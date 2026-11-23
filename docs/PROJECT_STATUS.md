@@ -1399,6 +1399,17 @@ ChatTTS / RVC 目录保留但已停用（无进程、无自启、无代码引用
 
 历史教训：11-19 上午清过一次后，下午又连发多条验证却未清，导致 12 条测试对话混进真实记忆。
 
+补充约定（2026-11-23）：**提交身份一律用仓库配置**，不要用 `git -c user.name=... 提交` 覆盖。
+
+```text
+repo user.name  : libingyou527-sketch
+repo user.email : libingyou527-sketch@users.noreply.github.com
+```
+
+历史上有 74 个提交用了临时身份 `xilian <xilian@local>`，19 个用了
+`pink-diary-pet <noreply@example.local>`，这些不会计入 GitHub 贡献图。
+是否重写历史（filter-repo + 强推）另议；默认只保证**从今往后**归属正确。
+
 ### 25.4 当前配置快照
 
 ```text
