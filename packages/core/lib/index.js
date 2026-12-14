@@ -6094,6 +6094,18 @@ ctx.effect(() => {
 	/** 「无图形环境」提示只在进程生命周期内打一次，避免守护循环刷屏 */
 	let displayWarned = false;
 	/** 用已确认存在的 Electron 路径拉起桌面 Helper（每只桌面宠物一个局部小窗口）。 */
+	/** DSH 0.3.0 Token Provider 广播的带令牌入口地址（打开站点时用）。 */
+	let authedEntryUrl = "";
+	try {
+		ctx.on?.("webserver/entry-url", (baseUrl, entries) => {
+			try {
+				const list = Array.isArray(entries) ? entries : [];
+				const pick = list.find((item) => item && item.open) ?? list[0];
+				if (pick && typeof pick.url === "string" && pick.url) authedEntryUrl = pick.url;
+			} catch {}
+		});
+	} catch {}
+
 	const launchHelper = (electronPath) => {
 		if (helper || disposed) return;
 		if (!hasDesktopPet && !desktopModeEverActive) return;
@@ -6109,7 +6121,13 @@ ctx.effect(() => {
 			return;
 		}
 		const origin = `http://127.0.0.1:${port}`;
-		const siteUrl = ctx.connection.authenticatedUrl(origin);
+		// DSH 0.3.0 起 connection.authenticatedUrl 被 Token Provider 取代：
+		// 监听 webserver/entry-url 拿带令牌入口；旧宿主仍回退到 authenticatedUrl。
+		let siteUrl = origin;
+		try {
+			if (typeof ctx.connection?.authenticatedUrl === "function") siteUrl = ctx.connection.authenticatedUrl(origin);
+			else if (authedEntryUrl) siteUrl = authedEntryUrl;
+		} catch {}
 		const configUrl = `${origin}${ROUTE_PREFIX}/config`;
 		helper = new HelperProcess({
 			electronPath,

@@ -114,3 +114,48 @@ node scripts/verify.mjs          # 仓库自带校验
 
 也记一笔，写清原因（如"新版只改了余额功能的 UI，我们不需要"）。
 这样半年后不会重复评估。
+
+---
+
+## 7. 0.4.14 评估（2026-12-14）
+
+DSH 升级到 0.3.0-rc.2 后，用户安装了新插件 `dsh-pet@0.4.14`。
+核查结果：**0.4.14 不是 0.3.8 的增量补丁，而是一次架构级重写**。
+
+```text
+0.3.8（我们的 fork 基线）  单文件 lib/index.js（约 8k 行）+ lib/client.js
+0.4.14（新上游）           470 个 TS 源文件（src/）→ 打包成 lib 大包
+                           新增 Cordis API：petApi7340
+                             voice.register / speech.register / memory.register / balance.register
+```
+
+### 0.4.0 → 0.4.14 新增功能（要点）
+
+```text
+语音      可插拔 TTS/ASR 接口；内置 Edge TTS 与 DeepSeek 官方语音；回复语音播报；
+          按住说话；音色/音量设置；通知播报；气泡等语音播完再收
+对话      右侧栏对话面板；图片四种传法；图片进记忆；回复联动动作；按图说话
+设置      设置页重做（桌宠配置 / AI 服务 / 对话）；每只宠物编辑；头像上传；
+          模型列表拉取；余额服务商；每卡片恢复默认；右键菜单排序；开机自启
+记忆      长期记忆实现可替换：内置 PowerContext，第三方插件可通过 Cordis 注册
+交互      多只宠物；物理：碰撞动画 / 抛拽倾斜 / 弹簧跟手；睡眠与梦话；
+          天气与位置；通知与工作状态；8 种语言；独立模式（Windows/Linux/macOS）
+0.4.14    笔记面板（与待办双向关联）、余额查询列表、独立模式配置存程序目录
+```
+
+### 与 dsh-xilian-core 的关系
+
+我们的 fork 中有 2226 行 lib/index.js 定制（提示词、表情、记忆块、TTS、菜单）
++ 10 个新增模块（boot/config/memory-*/video-storyboard/diary-tools）。
+上游 0.4.14 的新 API 无法直接替换这些定制；真正的同步需要把定制重新实现到新架构上，
+工作量远大于一次合并。当前先做的是**兼容性修复**，让 fork 能在 DSH 0.3.0 上继续运行：
+
+```text
+· package.json：加 engines.dsh = "^0.3.0-rc.2"（DSH 0.3.0 不再接受 ^0.2.0-rc.1 的 peer 范围）
+· lib/index.js：移除对已删除的 ctx.connection.authenticatedUrl 的硬依赖，
+                 改用 webserver/entry-url Token Provider 入口（旧宿主仍回退）
+· lib/client.js：ui-primitives 先尝试 `<包>/client`（DSH 0.3.0 动态插件包约定）
+· plugin_manager 重新启用 dsh-xilian-core（profile bundles 中已恢复）
+```
+
+后续是否要按 0.4.14 架构重写核心（或把定制拆成 companion plugin）尚未决定。

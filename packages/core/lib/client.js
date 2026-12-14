@@ -5885,10 +5885,18 @@ function makeFactory() {
 		const { useEffect, useRef, useState, useCallback } = react;
 		const { jsx: h } = require("react/jsx-runtime");
 		let primitives;
-		try {
-			primitives = require("@deepseek-ai/dsh-client-ui-primitives");
-		} catch (error) {
-			console.warn("[dsh-pet] 图标模块不可用：" + (error instanceof Error ? error.message : String(error)));
+		// DSH 0.3.0 起 ui-primitives 是动态插件包，推荐 `<包名>/client`；旧宿主只认包根。
+		for (const specifier of ["@deepseek-ai/dsh-client-ui-primitives/client", "@deepseek-ai/dsh-client-ui-primitives"]) {
+			try {
+				const mod = require(specifier);
+				if (mod && Object.keys(mod).length > 0) {
+					primitives = mod;
+					break;
+				}
+			} catch (error) {
+				if (specifier.endsWith("/client")) continue;
+				console.warn("[dsh-pet] 图标模块不可用：" + (error instanceof Error ? error.message : String(error)));
+			}
 		}
 		let renderIconSvg;
 		try {

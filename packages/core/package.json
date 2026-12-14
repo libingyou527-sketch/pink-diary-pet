@@ -74,7 +74,8 @@
   },
   "license": "MIT",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.12.0",
+    "dsh": "^0.3.0-rc.2"
   },
   "dependencies": {
     "ws": "^8.22.0",
@@ -90,7 +91,8 @@
         "0.2.0-rc.1": "compatible",
         "0.2.0-rc.2": "compatible",
         "0.2.1-rc.2": "compatible",
-        "0.2.1-rc.3": "compatible"
+        "0.2.1-rc.3": "compatible",
+        "0.3.0-rc.2": "compatible"
       }
     },
     "client": {
