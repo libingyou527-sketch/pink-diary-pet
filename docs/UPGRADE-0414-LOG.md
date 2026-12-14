@@ -70,7 +70,7 @@ git：
 
 | 迭代 | 状态 | commit | tag | 备注 |
 |---|---|---|---|---|
-| 迭代一 · 记忆数据层 | 实现与单测完成，待重启冒烟 | 待提交 | 待打 tag | 见下方“迭代一” |
+| 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
 | 迭代二 · 接口骨架 | 未开始 | — | — | |
 | 迭代三 · 语音增强 + 侧栏面板 | 未开始 | — | — | |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
@@ -78,7 +78,7 @@ git：
 
 ---
 
-## 迭代一 · 记忆数据层（进行中）
+## 迭代一 · 记忆数据层（完成）
 
 ### 改动文件
 
@@ -118,7 +118,11 @@ git：
 - 命令：`node --test tests/memory-blocks.test.mjs tests/memory-chat-store.test.mjs tests/diary-tools.test.mjs`
 - JS 语法检查通过（`node --check`）；仓库 `verify` 仍有历史隐私告警（不在本次范围）。
 
-### 待完成
+### 运行验证（2026-12-14 22:44–22:47）
 
-- [ ] 重启 DSH 加载迭代一代码并冒烟（本地对话仍需可用、QQ 主人私聊可用、boot log 无新增报错）
-- [ ] 冒烟通过后独立 commit + tag
+- `~/.dsh/xilian-boot.log` 新进程 `pid 20184`：`apply ok (sync)`，无新增报错。
+- 重启后本机探测：`/dsh-pet-7340/config`、`/dsh-pet-7340/state`、
+  `/dsh-pet-7340/chat/memory` 均返回 200；非法 `DELETE /chat?pet=main&ts=abc`
+  返回 `bad-request` 且未改数据。
+- 用户确认：桌宠正常出现、本地对话正常回复、QQ 主人私聊正常回复。
+- 回滚点：commit `c9c7ef9`，tag `iter1-memory-20261214`。
