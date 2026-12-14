@@ -25,7 +25,7 @@ test("settings copy names the history-view setting and says it does not affect m
 });
 
 test("active config docs describe history viewing, not model context", () => {
-    assert.match(readme, /历史查看接口按 `chatMemoryRounds` 返回最近轮数，模型上下文由上下文窗口与结构化记忆决定/);
+    assert.match(readme, /只影响 `GET \/chat` 历史查看与右侧栏历史显示，不影响模型上下文/);
     assert.match(readme, /不影响模型上下文/);
     assert.doesNotMatch(readme, /每次请求只带最近 `chatMemoryRounds` 轮/);
     assert.doesNotMatch(readme, /每次请求只取最近 `chatMemoryRounds` 轮/);

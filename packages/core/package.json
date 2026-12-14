@@ -1,7 +1,7 @@
 {
   "name": "dsh-xilian-core",
   "version": "0.1.0",
-  "description": "絮的独立内核（fork 自 dsh-pet 0.3.8）：宿主大脑 + 浏览器前端 + 桌面窗口",
+  "description": "絮的独立桌宠内核：基于 dsh-pet 0.3.8 定制、按 0.4.14 特性增量升级的 DSH 桌宠，含本地语音、结构化记忆与日记。",
   "icon": "assets/logo.png",
   "keywords": [
     "dsh",
@@ -14,13 +14,14 @@
     "cordis",
     "react"
   ],
-  "homepage": "https://github.com/PC2005-cloud/dsh-pet#readme",
+  "homepage": "https://github.com/libingyou527-sketch/pink-diary-pet#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/PC2005-cloud/dsh-pet.git"
+    "url": "git+https://github.com/libingyou527-sketch/pink-diary-pet.git",
+    "directory": "packages/core"
   },
   "bugs": {
-    "url": "https://github.com/PC2005-cloud/dsh-pet/issues"
+    "url": "https://github.com/libingyou527-sketch/pink-diary-pet/issues"
   },
   "type": "module",
   "main": "lib/boot.js",
