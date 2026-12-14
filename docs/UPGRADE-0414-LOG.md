@@ -72,7 +72,7 @@ git：
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
 | 迭代二 · 接口骨架 | 完成 | `e9f23c4` | `iter2-providers-20261214` | 单测 20/20 + 重启冒烟通过；见下方“迭代二” |
-| 迭代三 · 语音增强 + 侧栏面板 | 进行中 · 3.1/3.2 完成；3.3 已实现待冒烟 | `5754ccc` | `iter3b-asr-20261215` | 3.2 本地 ASR 已实测通过；3.3 侧栏对话面板实现完成，UI 冒烟待重启；动作联动待做 |
+| 迭代三 · 语音增强 + 侧栏面板 | 进行中 · 3.1/3.2 完成；3.3 渲染修复待复验 | `bcb4926` | `iter3b-asr-20261215`（3.3 待补） | 3.3 标签已注册、用户已打开但正文曾空白；已修 JSX children 并加回归测试；动作联动待做 |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
 
@@ -304,7 +304,7 @@ git：
 
 ---
 
-## 迭代三 · 3.3 右侧栏对话面板（实现与单测完成，待重启 UI 冒烟）
+## 迭代三 · 3.3 右侧栏对话面板（实现与单测完成；渲染缺陷已修，待重载复验）
 
 ### 改动文件
 
@@ -317,8 +317,9 @@ git：
     删除/清空走现有 owner-local `DELETE /chat`（带 `ts` 删轮，不带 `ts` 清空）。
   - 面板在 Web `/state` 观察到当前宠物 `say` 更新时静默刷新历史；旧弹窗与桌面 helper 对话保持不变。
   - 新增中英文 `sidebarChat*` 文案与面板专用样式。
-- `tests/sidebar-chat.test.mjs`（新增，6 项）：可选标签注册/注销、无服务降级、路由编码、
-  `say` 刷新事件、按轮分组、文案双语定义与关键语义。
+- `tests/sidebar-chat.test.mjs`（新增，7 项）：可选标签注册/注销、无服务降级、路由编码、
+  `say` 刷新事件、按轮分组、文案双语定义与关键语义，以及用假 `jsx(type, props, maybeKey)`
+  验证面板组件确实把 children 放进 props 的渲染回归。
 
 ### 范围/语义
 
@@ -329,10 +330,35 @@ git：
 
 ### 验证
 
-- `node --test "tests/*.test.mjs"`：**46 项全部通过**（既有 40 + 新增 6）。
+- `node --test "tests/*.test.mjs"`：**47 项全部通过**（既有 40 + 新增 7）。
 - JS 语法检查通过。
-- 待用户刷新/重启 DSH 页面后冒烟：
-  - 右侧栏 guide 出现「桌宠对话」并可打开标签；
-  - 面板能显示当前宠物最近 N 轮、发送消息、按轮删除、清空历史；
+- 2026-12-15 00:53（`~/.dsh/xilian-boot.log` pid 7952）重启后 `apply ok (sync)`、无报错；
+  live `sidebar.right.pane.tab` 中出现 `pet → dsh-xilian-core/pet-chat`（active）。用户确认右侧栏
+  guide 出现「桌宠对话」，点击后标签栏出现，但正文空白。
+- 根因：本机 `h` 取自 `react/jsx-runtime` 的 `jsx(type, props, maybeKey)`，第三参数是 key
+  而不是 children；面板里按 `createElement(type, props, children)` 的方式传 children，导致整棵
+  渲染树没有子节点（guide 图标同理为空）。已用本地包装把 children 合并进 props，并补渲染回归测试
+  （commit `bcb4926`）。
+- 待用户刷新/重启 DSH 页面后复验：
+  - 右侧栏「桌宠对话」正文出现；能显示当前宠物最近 N 轮、发送消息、按轮删除、清空历史；
+  - guide 中的「桌宠对话」图标出现；
   - 浏览器 console 与 `~/.dsh/xilian-boot.log` 均无新增报错。
-- 回滚点：commit `5754ccc`；tag 待 UI 冒烟后补。
+- 回滚点：commit `5754ccc`（面板）+ `bcb4926`（渲染修复）；tag 待复验后补。
+
+---
+
+## 2026-12-15 小改动 · 插件详情页描述与 README 修正
+
+- 插件管理器 p2 截图中的页面确实沿用了上游 `dsh-pet` 的 README：标题/徽章、npm 包名、
+  `dsh plugin ... add dsh-pet` 安装命令、97 个动画与素材数量都不属于本 fork。
+- `packages/core/package.json`：描述改为「基于 dsh-pet 0.3.8 定制、按 0.4.14 特性增量升级…」；
+  homepage / repository / bugs 从上游 `PC2005-cloud/dsh-pet` 指向本 fork
+  `libingyou527-sketch/pink-diary-pet`（repository.directory = `packages/core`）。基线仍按事实
+  保留 0.3.8，没有把尚未完成的 0.4.14 写成已完成。
+- `packages/core/README.md`：替换为 dsh-xilian-core 自己的 README（功能、入口、部署、数据位置、
+  未完成项、上游归属与许可），保留上游基线链接并说明上游命令不适用于本 fork。
+- `tests/history-view-copy.test.mjs`：改为校验新 README 中「历史查看条数只影响历史查看/侧栏显示、
+  不影响模型上下文」的表述。
+- 验证：`node --test "tests/*.test.mjs"` 47/47 通过；`packages/core/package.json` JSON 解析通过。
+  插件详情页的实际刷新显示待用户重新打开页面/重启 DSH 后确认。
+- 回滚点：commit `a7629da`。
