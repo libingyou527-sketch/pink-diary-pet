@@ -6527,7 +6527,13 @@ function injectSidebarChatCss() {
 
 //#region sidebar-chat-ui
 function makeSidebarChatPanel(rt) {
-	const { h, useState, useEffect, useRef } = rt;
+	const { useState, useEffect, useRef } = rt;
+	// `rt.h` is react/jsx-runtime's `jsx(type, props, maybeKey)`: its third
+	// argument is a key, never children. Normalize the three-argument form
+	// used below so every render tree actually carries its children.
+	const h = (type, props, children) => children === void 0
+		? rt.h(type, props)
+		: rt.h(type, { ...(props ?? {}), children });
 	return function SidebarChatPanel() {
 		const [pets, setPets] = useState([]);
 		const [petId, setPetId] = useState("");
@@ -7038,23 +7044,24 @@ function makeFactory() {
 					height: size,
 					viewBox: "0 0 24 24",
 					fill: "none",
-					"aria-hidden": "true"
-				}, [
-					h("path", {
-						key: "bubble",
-						d: "M5.5 5.25h13a2.25 2.25 0 0 1 2.25 2.25v7.5a2.25 2.25 0 0 1-2.25 2.25H11.5l-4.25 3v-3h-1.75a2.25 2.25 0 0 1-2.25-2.25V7.5a2.25 2.25 0 0 1 2.25-2.25Z",
-						stroke: "currentColor",
-						strokeWidth: 1.5,
-						strokeLinejoin: "round"
-					}),
-					h("path", {
-						key: "lines",
-						d: "M7.5 9.25h9M7.5 12.25h6",
-						stroke: "currentColor",
-						strokeWidth: 1.5,
-						strokeLinecap: "round"
-					})
-				]);
+					"aria-hidden": "true",
+					children: [
+						h("path", {
+							key: "bubble",
+							d: "M5.5 5.25h13a2.25 2.25 0 0 1 2.25 2.25v7.5a2.25 2.25 0 0 1-2.25 2.25H11.5l-4.25 3v-3h-1.75a2.25 2.25 0 0 1-2.25-2.25V7.5a2.25 2.25 0 0 1 2.25-2.25Z",
+							stroke: "currentColor",
+							strokeWidth: 1.5,
+							strokeLinejoin: "round"
+						}),
+						h("path", {
+							key: "lines",
+							d: "M7.5 9.25h9M7.5 12.25h6",
+							stroke: "currentColor",
+							strokeWidth: 1.5,
+							strokeLinecap: "round"
+						})
+					]
+				});
 				ctx.effect(() => {
 					const disposeCss = injectSidebarChatCss();
 					let disposeTab = () => {};

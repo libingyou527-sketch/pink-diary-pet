@@ -18,6 +18,17 @@ assert.notEqual(end, -1, "client.js must close the sidebar-chat-core region");
 const core = new Function(
     clientSource.slice(start, end) + "\nreturn { sidebarChatHistoryUrl, sidebarChatSendUrl, sidebarChatDeleteUrl, groupSidebarChatRounds, registerSidebarChatTab, sidebarChatRefreshEvents };"
 )();
+const uiStart = clientSource.indexOf("//#region sidebar-chat-ui");
+const uiEnd = clientSource.indexOf("//#endregion", uiStart);
+assert.notEqual(uiStart, -1, "client.js must keep the sidebar-chat-ui region");
+assert.notEqual(uiEnd, -1, "client.js must close the sidebar-chat-ui region");
+const buildSidebarChatPanel = new Function(
+    "t",
+    "flattenConfigPets",
+    "sendChat",
+    "playReplyVoice",
+    clientSource.slice(start, uiEnd) + "\nreturn makeSidebarChatPanel;"
+);
 
 test("sidebar tab registration uses the DSH tab contract and disposes both registrations", () => {
     let definition;
@@ -158,4 +169,60 @@ test("sidebar chat copy exists in both languages and keeps the history-view sema
     assert.match(clientSource, /sidebarChatHistoryNote: "显示最近 \{n\} 轮；由设置页「历史查看条数」决定，不影响模型上下文。"/);
     assert.match(clientSource, /sidebarChatConfirmClear: "[^"]*QQ 对话不受影响/);
     assert.match(clientSource, /registerSidebarChatTab\(ctx, \{/);
+});
+
+test("sidebar chat component renders children through jsx-runtime props", () => {
+    const states = [
+        [{ id: "main", name: "絮" }],
+        "main",
+        [
+            { role: "user", content: "在吗", ts: 10 },
+            { role: "assistant", content: "在的", ts: 10 }
+        ],
+        5,
+        false,
+        false,
+        false,
+        "",
+        [],
+        null,
+        ""
+    ];
+    let stateIndex = 0;
+    let refCount = 0;
+    const makePanel = buildSidebarChatPanel(
+        (key) => key,
+        () => [],
+        async () => ({ ok: false }),
+        async () => {}
+    );
+    const Panel = makePanel({
+        // Real react/jsx-runtime's third argument is a key, never children.
+        h: (type, props) => ({ type, props: props ?? {} }),
+        useState(initial) {
+            const value = states[stateIndex];
+            stateIndex += 1;
+            return [value === undefined ? initial : value, () => {}];
+        },
+        useEffect() {},
+        useRef(initial) {
+            refCount += 1;
+            return { current: initial };
+        }
+    });
+    const tree = Panel();
+    const textOf = (node) => {
+        if (node === null || node === undefined || typeof node === "boolean") return "";
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(textOf).join(" ");
+        if (typeof node === "object") return textOf(node.props?.children);
+        return "";
+    };
+    const text = textOf(tree);
+    assert.ok(stateIndex >= 10);
+    assert.ok(refCount >= 4);
+    assert.match(text, /在吗/);
+    assert.match(text, /在的/);
+    assert.match(text, /sidebarChatSend/);
+    assert.notEqual(tree?.props?.children, undefined);
 });
