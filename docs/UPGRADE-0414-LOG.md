@@ -71,7 +71,7 @@ git：
 | 迭代 | 状态 | commit | tag | 备注 |
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
-| 迭代二 · 接口骨架 | 未开始 | — | — | |
+| 迭代二 · 接口骨架 | 实现与单测完成，待重启冒烟 | 待提交 | 待打 tag | 见下方“迭代二” |
 | 迭代三 · 语音增强 + 侧栏面板 | 未开始 | — | — | |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
@@ -126,3 +126,33 @@ git：
   返回 `bad-request` 且未改数据。
 - 用户确认：桌宠正常出现、本地对话正常回复、QQ 主人私聊正常回复。
 - 回滚点：commit `c9c7ef9`，tag `iter1-memory-20261214`。
+
+---
+
+## 迭代二 · 接口骨架（进行中）
+
+### 改动文件
+
+- `packages/core/lib/pet-providers.js`（新增）：记忆 / 语音合成 / 语音识别三个 provider 注册表。
+  - 记忆注册表内置 `native`（“内置记忆”），`resolve` 对空 id / 未注册 id 回落 `native`；支持外部
+    provider 注册、注销、列出（形状对齐 dsh-pet 0.4.14 的 `memory.register/list/resolve`）。
+  - 语音注册表校验 `id/name/voices/synthesize/format/timeoutMs`，目录返回 `providerId/voiceId`
+    限定 id；没有内置云 TTS。
+  - 识别注册表默认空，只提供注册/列出接口；没有内置云 STT。
+- `packages/core/lib/index.js`：
+  - host `petApi7340` 服务从 `balance` 扩展为
+    `{ balance, voice, speech, memory }`，成员与上游一致：
+    `voice.register/list`、`speech.register/list`、`memory.register/list/resolve`。
+  - 内置 GPT-SoVITS 注册为语音 provider：id `gptsovits`、音色 `gsv`（名称“絮”，标签“本地自训”），
+    `synthesize` 复用现有 GPT-SoVITS 管线（仍保留原 `/dsh-tts-api/speak` 不变）。
+  - 新增只读目录接口：`GET /dsh-pet-7340/memory/providers`、
+    `GET /dsh-pet-7340/voice/voices`、`GET /dsh-pet-7340/voice/hear-providers`。
+  - 现有结构记忆 + 日记仍由原聊天链路执行；PowerContext 不注册、不启用，provider 槽位保留，
+    默认始终是 `native`。
+- `tests/provider-registry.test.mjs`（新增）：注册表校验、目录形状、注销与回落测试。
+
+### 验证
+
+- `node --test "tests/*.test.mjs"`：20 项全部通过（既有 16 + 新增 4）。
+- JS 语法检查通过。
+- 待重启后验证：boot log、provider 目录接口、原有本地 / QQ 对话仍正常。

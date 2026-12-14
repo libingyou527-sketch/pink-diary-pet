@@ -18,6 +18,7 @@ import { createStructuredSummaryWorker } from "./memory-summary.js";
 import { prepareStructuredContext } from "./memory-context.js";
 import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from "./memory-tools.js";
 import { createChatMemoryStore, parseTimestampList } from "./memory-chat-store.js";
+import { createMemoryProviderRegistry, createSpeechProviderRegistry, createVoiceProviderRegistry } from "./pet-providers.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
 
@@ -3851,10 +3852,28 @@ const reloadRuntimeConfig = () => {
 	};
 	const state = new PollStateStore();
 	const menuRegistry = new MenuRegistry();
-	ctx.provide("petApi7340", { balance: {
-		register: registerBalanceProvider,
-		list: listBalanceProviders
-	} });
+	const memoryProviders = createMemoryProviderRegistry();
+	const voiceProviders = createVoiceProviderRegistry();
+	const speechProviders = createSpeechProviderRegistry();
+	ctx.provide("petApi7340", {
+		balance: {
+			register: registerBalanceProvider,
+			list: listBalanceProviders
+		},
+		voice: {
+			register: voiceProviders.register,
+			list: voiceProviders.list
+		},
+		speech: {
+			register: speechProviders.register,
+			list: speechProviders.list
+		},
+		memory: {
+			register: memoryProviders.register,
+			list: memoryProviders.list,
+			resolve: memoryProviders.resolve
+		}
+	});
 	const playback = new PlaybackStore();
 	const workStatus = new WorkStatusStore();
 	/** 外部写入槽：固定会话 id，最后写入者生效；不做多写者仲裁/租约/会话管理 */
@@ -7581,6 +7600,42 @@ if (rest === "diary") {
 				obj: { ok: true, pet: who.petId, entry: who.entry, length: system.length, system }
 			};
 		}
+		if (rest === "memory/providers") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...memoryProviders.list() }
+			};
+		}
+		if (rest === "voice/voices") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...voiceProviders.list() }
+			};
+		}
+		if (rest === "voice/hear-providers") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...speechProviders.list() }
+			};
+		}
 		if (rest === "chat/memory") {
 			if (method !== "GET" && method !== "DELETE") return {
 				kind: "json",
@@ -7986,6 +8041,27 @@ if (rest === "diary") {
 		}
 		return { url: TTS_AUDIO_PREFIX + "/" + id };
 	};
+	try {
+		voiceProviders.register({
+			id: "gptsovits",
+			name: "GPT-SoVITS",
+			voices: [{ id: "gsv", name: "絮", tag: "本地自训" }],
+			format: "wav",
+			timeoutMs: 120000,
+			async synthesize(input) {
+				if (input?.voice !== undefined && String(input.voice) !== "gsv") {
+					throw new Error("GPT-SoVITS 只支持音色 gsv");
+				}
+				const output = await synthesizeGsv({ text: String(input?.text ?? ""), custom: readGsvSettings() });
+				const audioId = String(output?.url ?? "").slice(TTS_AUDIO_PREFIX.length + 1);
+				const hit = ttsFiles.get(audioId);
+				if (!hit?.file) throw new Error("GPT-SoVITS 合成缓存缺失");
+				return new Uint8Array(await readFile(hit.file));
+			}
+		});
+	} catch (error) {
+		console.warn("[xilian] GPT-SoVITS voice provider 注册失败：" + String(error?.message ?? error));
+	}
 	/**
 	 * DSH 0.3.0 起 WebServer 路由默认要求认证（required）。本插件原有的本机调用方
 	 * （QQ 宿主、本地管理/冒烟脚本、桌面 Helper）不带 Cookie；这里只对 loopback Host
