@@ -20,6 +20,8 @@ import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from
 import { createChatMemoryStore, parseTimestampList } from "./memory-chat-store.js";
 import { createMemoryProviderRegistry, createSpeechProviderRegistry, createVoiceProviderRegistry } from "./pet-providers.js";
 import { createWhisperStagger } from "./whisper-stagger.js";
+import { createDshSpeechProvider } from "./dsh-speech-provider.js";
+import { createHearService } from "./speech-hear.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
 
@@ -3856,6 +3858,23 @@ const reloadRuntimeConfig = () => {
 	const memoryProviders = createMemoryProviderRegistry();
 	const voiceProviders = createVoiceProviderRegistry();
 	const speechProviders = createSpeechProviderRegistry();
+	const getSpeechToText = () => {
+		try {
+			return typeof ctx.get === "function" ? ctx.get("speechToText", false) : ctx.speechToText;
+		} catch {
+			return void 0;
+		}
+	};
+	try {
+		speechProviders.register(createDshSpeechProvider({ getSpeechToText }));
+	} catch (error) {
+		console.warn("[dsh-pet] DSH speech provider 注册失败：" + String(error?.message ?? error));
+	}
+	const hearService = createHearService({
+		resolveProvider: (id) => speechProviders.resolve(id),
+		list: speechProviders.list,
+		defaultProviderId: "dsh"
+	});
 	ctx.provide("petApi7340", {
 		balance: {
 			register: registerBalanceProvider,
@@ -3875,6 +3894,43 @@ const reloadRuntimeConfig = () => {
 			resolve: memoryProviders.resolve
 		}
 	});
+	// 本地 SenseVoice 是默认：DSH 的“自动”选择会在已登录 DeepSeek 时优先云端。
+	// 只在用户没有显式选择时设为本地；之后仍可在 DSH 语音输入设置里切到云端。
+	if (typeof ctx.inject === "function") {
+		ctx.inject(["speechToText"], (scope) => {
+			scope.effect(() => {
+				const speech = typeof scope.get === "function" ? scope.get("speechToText", false) : scope.speechToText;
+				if (!speech || typeof speech.snapshot !== "function" || typeof speech.configure !== "function") return;
+				const abort = new AbortController();
+				let stopped = false;
+				const ensureLocal = async (snapshot) => {
+					if (stopped || !snapshot || snapshot.selection?.mode !== "auto") return true;
+					const providers = Array.isArray(snapshot.providers) ? snapshot.providers : [];
+					if (!providers.some((item) => String(item?.id) === "sensevoice-local")) return false;
+					await speech.configure({ providerId: "sensevoice-local" });
+					return true;
+				};
+				void (async () => {
+					try {
+						if (await ensureLocal(speech.snapshot())) return;
+						if (typeof speech.follow === "function") {
+							for await (const snapshot of speech.follow(abort.signal)) {
+								if (await ensureLocal(snapshot)) return;
+							}
+						}
+					} catch (error) {
+						if (!abort.signal.aborted) {
+							console.warn("[dsh-pet] 设置本地语音识别默认失败：" + String(error?.message ?? error));
+						}
+					}
+				})();
+				return () => {
+					stopped = true;
+					abort.abort();
+				};
+			}, "dsh-pet: local speech default");
+		});
+	}
 	const playback = new PlaybackStore();
 	const workStatus = new WorkStatusStore();
 	/** 外部写入槽：固定会话 id，最后写入者生效；不做多写者仲裁/租约/会话管理 */
@@ -7635,6 +7691,74 @@ if (rest === "diary") {
 				kind: "json",
 				status: 200,
 				obj: { ok: true, ...speechProviders.list() }
+			};
+		}
+		if (rest === "voice/asr-status") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			try {
+				const speech = getSpeechToText();
+				if (!speech || typeof speech.snapshot !== "function") return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, available: false, reason: "speech-service-missing" }
+				};
+				const snapshot = speech.snapshot() ?? {};
+				const providers = Array.isArray(snapshot.providers) ? snapshot.providers.map((provider) => {
+					const preparation = provider?.preparation ?? {};
+					return {
+						id: String(provider?.id ?? ""),
+						name: String(provider?.name ?? ""),
+						location: String(provider?.location ?? ""),
+						phase: String(preparation.phase ?? "unknown"),
+						...preparation.reason ? { reason: String(preparation.reason) } : {},
+						...Number.isFinite(preparation.completedBytes) ? { completedBytes: preparation.completedBytes } : {},
+						...Number.isFinite(preparation.totalBytes) ? { totalBytes: preparation.totalBytes } : {},
+						...preparation.message ? { message: String(preparation.message) } : {}
+					};
+				}) : [];
+				const selection = snapshot.selection && typeof snapshot.selection === "object" ? {
+					mode: snapshot.selection.mode === "explicit" ? "explicit" : "auto",
+					providerId: String(snapshot.selection.providerId ?? ""),
+					language: String(snapshot.selection.language ?? "")
+				} : null;
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, available: true, speechProvider: "dsh", selection, providers }
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: false, reason: "generate-error", message: error instanceof Error ? error.message : String(error) }
+				};
+			}
+		}
+		if (rest === "voice/hear") {
+			if (method !== "POST") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			let parsed;
+			try {
+				parsed = JSON.parse(body ?? "null");
+			} catch {
+				return {
+					kind: "json",
+					status: 400,
+					obj: { ok: false, reason: "bad-request", message: "invalid JSON body" }
+				};
+			}
+			const result = await hearService.hear(parsed, signal);
+			return {
+				kind: "json",
+				status: 200,
+				obj: result
 			};
 		}
 		if (rest === "chat/memory") {

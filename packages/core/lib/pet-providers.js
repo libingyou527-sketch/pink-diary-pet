@@ -11,6 +11,14 @@ const VOICE_ID_SEPARATOR = "/";
 
 export const NATIVE_MEMORY_ID = "native";
 
+/** A speech provider is missing a required capability (plugin, credential or model). */
+export class SpeechUnavailableError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "SpeechUnavailableError";
+    }
+}
+
 function isRecord(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }

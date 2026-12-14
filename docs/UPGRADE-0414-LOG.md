@@ -72,7 +72,7 @@ git：
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
 | 迭代二 · 接口骨架 | 完成 | `e9f23c4` | `iter2-providers-20261214` | 单测 20/20 + 重启冒烟通过；见下方“迭代二” |
-| 迭代三 · 语音增强 + 侧栏面板 | 进行中 · 3.1 完成 | `0e7b853` | `iter3a-voice-20261214` | 3.1 重启冒烟通过；ASR/侧栏/动作待后续子模块 |
+| 迭代三 · 语音增强 + 侧栏面板 | 进行中（3.1 完成；3.2 ASR 待重启） | `0e7b853` | `iter3a-voice-20261214` | 3.1 冒烟通过；3.2 本地 SenseVoice + 按住说话实现待验证 |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
 
@@ -203,4 +203,57 @@ git：
 
 - ASR/按住说话：用户已选择 **本地 SenseVoice 默认，云识别仅可选且默认关闭**；下一子模块接入
   DSH 语音输入/`speechToText` 适配与按住说话 UI，并避免默认启用云识别。
+- 侧栏对话面板、回复动作联动尚未开始。
+
+---
+
+## 迭代三 · 3.2 ASR：本地 SenseVoice + 按住说话（实现与单测完成，待重启）
+
+### 依赖与配置
+
+- 用户选择：本地 **SenseVoice 默认**；DeepSeek 云识别只作为可选 provider，默认关闭。
+- 已通过 `plugin_manager` 启用 DSH 官方 `@deepseek-ai/dsh-experimental-voice-input-bundle`
+  （profile `bundles` 列表末位）；它提供 `speechToText` 服务、本地 SenseVoice、DeepSeek 云识别、
+  语音 Remote 与官方语音输入 UI。该变更在 profile，不在本仓库提交。
+- 本插件用可选 `ctx.get("speechToText")` / `ctx.inject(["speechToText"])` 接入，不把语音服务写成
+  硬依赖；关闭语音 Bundle 时本插件仍能启动，按住说话会返回不可用原因。
+
+### 改动文件
+
+- `packages/core/lib/pet-providers.js`：新增 `SpeechUnavailableError`。
+- `packages/core/lib/dsh-speech-provider.js`（新增）：把 DSH `speechToText` 适配成内置 `dsh` 语音
+  识别 provider。自动选择时优先本地 SenseVoice；用户显式选择云端时尊重云端。模型未准备时触发
+  `prepare` 并返回准备中说明；provider 缺失/未就绪/识别失败映射为可读错误。
+- `packages/core/lib/speech-hear.js`（新增）：`/voice/hear` 的输入校验（base64、大小、provider）、
+  默认 provider、超时/中止和错误分类。
+- `packages/core/lib/index.js`：
+  - 注册内置 `dsh` 语音识别 provider；`petApi7340.speech.list()` 不再为空。
+  - `ctx.inject(["speechToText"])`：在语音输入服务出现且本地 provider 注册后，如果 DSH 选择仍是
+    `auto`，调用 `configure({ providerId: "sensevoice-local" })` 把默认设为本地；显式选择不改。
+  - 新增 `POST /dsh-pet-7340/voice/hear` 与 `GET /dsh-pet-7340/voice/asr-status`。
+  - `/voice/hear` 默认使用 `dsh`；`/voice/hear` 请求可显式指定其它已注册 provider。
+- `packages/core/lib/client.js`：
+  - 本地对话窗口新增「按住说话」按钮：按住录音（上限 120 秒），松开后用 MediaRecorder 采集、
+    Web Audio 解码并重采样到 16 kHz 单声道 PCM16 WAV，base64 POST 到 `/voice/hear`，识别文本追加
+    到输入框。
+  - 处理麦克风权限/设备错误、录音为空、HTTP/业务失败与取消；识别进行中不允许发送消息。
+- `tests/dsh-speech-provider.test.mjs`、`tests/speech-hear.test.mjs`、
+  `tests/speech-audio.test.mjs`（新增）：provider 默认/云端、准备状态、错误分类、超时、WAV 编码。
+
+### 验证
+
+- `node --test "tests/*.test.mjs"`：**35 项全部通过**（既有 25 + 新增 10）。
+- JS 语法检查通过。
+- 待重启后验证：
+  - boot log 无新增报错；`/voice/hear-providers` 出现 `dsh`；
+  - `/voice/asr-status` 显示 selection 为 explicit + `sensevoice-local`，provider 列表含本地
+    SenseVoice 与 DeepSeek（未选择）；
+  - 首次按住说话触发本地模型准备（当前无缓存，预计需下载约 1GB 级模型）；准备完成后识别成功；
+  - 本地对话（文字、QQ 主人私聊）与前序功能不受影响。
+
+### 备注
+
+- 本地 SenseVoice 模型下载是运行期资源准备，不在仓库中；首次使用时由 DSH provider 的 `prepare`
+  或 DSH 语音输入详情页完成。
+- 云识别不默认启用；用户显式在 DSH 语音输入设置里选择 DeepSeek 后，本插件才使用云端。
 - 侧栏对话面板、回复动作联动尚未开始。
