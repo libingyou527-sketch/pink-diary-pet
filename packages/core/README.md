@@ -55,3 +55,4 @@ npm run install:host -- --profile desktop
 - 主项目：<https://github.com/libingyou527-sketch/pink-diary-pet>。
 - 升级计划与记录：主项目的 `docs/FEATURE-UPGRADE-PLAN.md`、`docs/UPGRADE-0414-LOG.md`。
 - 许可：MIT；上游版权与 QQ 集成归属见主项目的 `NOTICE` 与 `LICENSE`。
+- 上游 0.3.8 的动画/提示词/源视频素材条款以上游仓库说明为准（开源可用、禁止商用）；本 fork 只开源代码逻辑，不随仓库分发模型、图片或用户数据。
