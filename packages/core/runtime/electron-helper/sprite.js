@@ -153,6 +153,7 @@ class PetSprite {
     // 配图**地址**（POST /broadcast 的 url 参数；与 whisperImage 二选一，见 showWhisper）。
     // 两种形态由字段名区分，不靠嗅探——地址形态直接用、名称形态才按素材根拼路径。
     this.whisperUrl = '';
+    this.whisperVoiceToken = 0;
     // 工作状态联动（DSH 会话状态）：容器 1s 轮询 /state 递增 workTick → 本宠物按档位播动画+气泡。
     // 气泡单槽优先级 终态任务 > whisper > balance > 非终态任务（见 renderBubble）；
     // workStatusEnabled 未启用时完全免疫（与浏览器一致）
@@ -313,6 +314,7 @@ class PetSprite {
     this.inputRegionResize.disconnect();
     this.inputRegionElements.clear();
     if (this.bubbleTimer !== null) window.clearTimeout(this.bubbleTimer);
+    this.whisperVoiceToken += 1;
     if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
     if (this.workTimer !== null) window.clearTimeout(this.workTimer);
     if (this.chatClose) {

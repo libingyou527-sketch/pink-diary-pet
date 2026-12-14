@@ -72,7 +72,7 @@ git：
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
 | 迭代二 · 接口骨架 | 完成 | `e9f23c4` | `iter2-providers-20261214` | 单测 20/20 + 重启冒烟通过；见下方“迭代二” |
-| 迭代三 · 语音增强 + 侧栏面板 | 进行中（3.1 完成；3.2 ASR 待重启） | `0e7b853` | `iter3a-voice-20261214` | 3.1 冒烟通过；3.2 本地 SenseVoice + 按住说话实现待验证 |
+| 迭代三 · 语音增强 + 侧栏面板 | 进行中（3.1 完成；3.2 ASR 功能待重启验证） | `106065f` | `iter3a-voice-20261214` | 3.2 已实现，补上 desktop Helper 的本地对话语音/按住说话 |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
 
@@ -237,19 +237,35 @@ git：
     Web Audio 解码并重采样到 16 kHz 单声道 PCM16 WAV，base64 POST 到 `/voice/hear`，识别文本追加
     到输入框。
   - 处理麦克风权限/设备错误、录音为空、HTTP/业务失败与取消；识别进行中不允许发送消息。
+- `packages/core/lib/index.js`（补 desktop Helper 支持）：新增 `POST /dsh-pet-7340/voice/speak`
+  返回 WAV 文件（helper 通过 bridge 取音频）；`synthesizeGsv` 结果带回文件路径。
+- `packages/core/runtime/electron-helper/shared-core.js`（补 desktop Helper）：
+  - `sendChat` 返回 `text` / `voice`；本地对话响应带语音时通过 helper 的语音队列播放。
+  - 新增 `/voice/speak` 字节播放队列和语音忙碌/idle 查询；`readSay` 读取 `voice`。
+  - 本地对话窗口增加「按住说话」及录音/重采样/WAV 编码；识别文字填回输入框。
+- `packages/core/runtime/electron-helper/events.js`、`sprite.js`（补 desktop Helper）：
+  - 气泡在基础计时结束后，如果同文本回复语音仍在排队/播放，则等语音结束再收；新气泡/刷新/卸载作废旧等待。
+- `packages/core/runtime/electron-helper/main.js`（补 desktop Helper）：
+  - 只对 helper 自己的 file 页面放行麦克风采集；voice 路由的 bridge 超时提高到 300s。
 - `tests/dsh-speech-provider.test.mjs`、`tests/speech-hear.test.mjs`、
-  `tests/speech-audio.test.mjs`（新增）：provider 默认/云端、准备状态、错误分类、超时、WAV 编码。
+  `tests/speech-audio.test.mjs`、`tests/helper-runtime.test.mjs`（新增）：provider 默认/云端、
+  准备状态、错误分类、超时、WAV 编码、helper 语音标记与聊天返回。
 
 ### 验证
 
-- `node --test "tests/*.test.mjs"`：**35 项全部通过**（既有 25 + 新增 10）。
+- `node --test "tests/*.test.mjs"`：**37 项全部通过**（既有 25 + 新增 12）。
 - JS 语法检查通过。
+- 2026-12-14 23:45 重启后 host（`pid 4720`）已确认：`/voice/hear-providers` 返回内置 `dsh`；
+  `/voice/asr-status` 显示 `selection` 为 explicit + `sensevoice-local`，本地 SenseVoice 为
+  unprepared，DeepSeek 为 ready。host 侧默认本地、云可选的逻辑生效。
+- 用户截图发现：desktop helper 的本地对话没有「按住说话」——原因是桌面宠物窗口使用独立的
+  `runtime/electron-helper/shared-core.js`，不是 Web bundle。已补上 helper 的按住说话、语音播放、
+  气泡等待和麦克风权限；需要再次重启 helper 才能验证。
 - 待重启后验证：
-  - boot log 无新增报错；`/voice/hear-providers` 出现 `dsh`；
-  - `/voice/asr-status` 显示 selection 为 explicit + `sensevoice-local`，provider 列表含本地
-    SenseVoice 与 DeepSeek（未选择）；
-  - 首次按住说话触发本地模型准备（当前无缓存，预计需下载约 1GB 级模型）；准备完成后识别成功；
-  - 本地对话（文字、QQ 主人私聊）与前序功能不受影响。
+  - boot log 无新增报错；`/voice/hear-providers` 仍出现 `dsh`；`/voice/speak` 返回音频字节；
+  - 桌面 helper 的本地对话出现「按住说话」；按住并放开后能收到识别结果；
+  - 首次按触发本地模型准备（当前无缓存，预计需下载约 1GB 级模型）；准备完成后识别成功；
+  - 本地对话回复带 `[语音]` 时 helper 播放语音，气泡等语音结束再收；QQ/文字功能不受影响。
 
 ### 备注
 

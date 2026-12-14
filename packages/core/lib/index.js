@@ -7761,6 +7761,44 @@ if (rest === "diary") {
 				obj: result
 			};
 		}
+		if (rest === "voice/speak") {
+			if (method !== "POST") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			let parsed;
+			try {
+				parsed = JSON.parse(body ?? "null") ?? {};
+			} catch {
+				return {
+					kind: "json",
+					status: 400,
+					obj: { error: "invalid JSON body" }
+				};
+			}
+			const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+			if (!text) return {
+				kind: "json",
+				status: 400,
+				obj: { error: "empty text" }
+			};
+			try {
+				const out = await synthesizeGsv({ ...parsed, text });
+				if (!out?.file) throw new Error("语音音频文件缺失");
+				return {
+					kind: "file",
+					file: out.file,
+					contentType: "audio/wav"
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 502,
+					obj: { error: String(error?.message ?? error) }
+				};
+			}
+		}
 		if (rest === "chat/memory") {
 			if (method !== "GET" && method !== "DELETE") return {
 				kind: "json",
@@ -8164,7 +8202,7 @@ if (rest === "diary") {
 			const oldest = ttsFiles.keys().next().value;
 			ttsFiles.delete(oldest);
 		}
-		return { url: TTS_AUDIO_PREFIX + "/" + id };
+		return { url: TTS_AUDIO_PREFIX + "/" + id, file };
 	};
 	try {
 		voiceProviders.register({

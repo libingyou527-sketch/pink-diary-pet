@@ -1131,7 +1131,227 @@ async function sendChat(baseUrl, text, images = []) {
 		reason: o.reason === "provider-missing" || o.reason === "generate-error" || o.reason === "config-error" ? o.reason : "bad-request",
 		message: typeof o.message === "string" ? o.message : void 0
 	};
-	return { ok: true };
+	return { ok: true, text: typeof o.text === "string" ? o.text : "", voice: o.voice === true };
+}
+//#region voice-playback
+function createVoiceQueue(options = {}) {
+	const gapMs = Number.isFinite(options.gapMs) && options.gapMs >= 0 ? options.gapMs : 250;
+	const wait = typeof options.wait === "function" ? options.wait : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const jobs = [];
+	const waiters = [];
+	let active = null;
+	let pumping = false;
+	const matches = (job, text, kind) => {
+		if (!text || job.text !== text) return false;
+		return kind === void 0 || job.kind === kind;
+	};
+	const hasMatching = (text, kind) => {
+		if (!text) return false;
+		return active !== null && matches(active, text, kind) || jobs.some((job) => matches(job, text, kind));
+	};
+	const settleWaiters = () => {
+		for (let index = waiters.length - 1; index >= 0; index--) {
+			const waiter = waiters[index];
+			if (hasMatching(waiter.text, waiter.kind)) continue;
+			waiters.splice(index, 1);
+			waiter.resolve();
+		}
+	};
+	const pump = async () => {
+		if (pumping) return;
+		pumping = true;
+		try {
+			while (jobs.length > 0) {
+				const job = jobs.shift();
+				active = job;
+				try {
+					await job.run();
+					job.ok = true;
+				} catch (error) {
+					job.ok = false;
+					job.error = error;
+				}
+				active = null;
+				settleWaiters();
+				job.resolve({
+					ok: job.ok === true,
+					...job.error === void 0 ? {} : { error: job.error }
+				});
+				if (jobs.length > 0) await wait(gapMs);
+			}
+		} finally {
+			pumping = false;
+		}
+		settleWaiters();
+	};
+	const enqueue = (job) => {
+		if (!job || typeof job.run !== "function") throw new TypeError("voice job requires run()");
+		const text = typeof job.text === "string" ? job.text : "";
+		const kind = typeof job.kind === "string" ? job.kind : "reply";
+		let settle;
+		const done = new Promise((resolve) => { settle = resolve; });
+		jobs.push({
+			text,
+			kind,
+			run: job.run,
+			resolve: settle
+		});
+		void pump();
+		return done;
+	};
+	const isBusyForText = (text, kind) => hasMatching(typeof text === "string" ? text : "", kind);
+	const whenIdle = (text, kind) => {
+		const value = typeof text === "string" ? text : "";
+		if (!hasMatching(value, kind)) return Promise.resolve();
+		return new Promise((resolve) => { waiters.push({ text: value, kind, resolve }); });
+	};
+	return { enqueue, isBusyForText, whenIdle };
+}
+//#endregion
+const VOICE_QUEUE_GAP_MS = 250;
+const voiceQueue = createVoiceQueue({ gapMs: VOICE_QUEUE_GAP_MS });
+const isVoiceBusyForText = (text, kind) => voiceQueue.isBusyForText(text, kind);
+const whenVoiceIdle = (text, kind) => voiceQueue.whenIdle(text, kind);
+function playReplyVoiceWithBase(text, baseUrl) {
+	const value = String(text || "").trim();
+	if (!value) return Promise.resolve({ ok: false });
+	const speakUrl = String(baseUrl).replace(/\/chat(?:[?#].*)?$/, "/voice/speak");
+	return voiceQueue.enqueue({
+		text: value,
+		kind: "reply",
+		run: async () => {
+			const res = await fetch(speakUrl, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ text: value })
+			});
+			const type = res.headers.get("content-type") ?? "";
+			if (!res.ok || !type.startsWith("audio/")) {
+				let detail = "";
+				try {
+					const body = await res.json();
+					detail = typeof body?.error === "string" ? body.error : "";
+				} catch {}
+				throw new Error(detail || ("语音合成失败（HTTP " + res.status + "）"));
+			}
+			const blob = await res.blob();
+			const url = URL.createObjectURL(blob);
+			const audio = new Audio(url);
+			try {
+				await audio.play();
+			} catch (error) {
+				URL.revokeObjectURL(url);
+				throw error;
+			}
+			await new Promise((resolve) => {
+				const finish = () => {
+					audio.onended = null;
+					audio.onerror = null;
+					audio.onpause = null;
+					URL.revokeObjectURL(url);
+					resolve();
+				};
+				audio.onended = finish;
+				audio.onerror = finish;
+				audio.onpause = finish;
+			});
+		}
+	});
+}
+//#region speech-audio
+function encodePcm16Wav(samples) {
+	const bytes = new Uint8Array(44 + samples.length * 2);
+	const view = new DataView(bytes.buffer);
+	const text = (at, value) => { for (let i = 0; i < value.length; i++) bytes[at + i] = value.charCodeAt(i); };
+	text(0, "RIFF"); view.setUint32(4, bytes.length - 8, true); text(8, "WAVE"); text(12, "fmt ");
+	view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+	view.setUint32(24, 16000, true); view.setUint32(28, 32000, true);
+	view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, "data");
+	view.setUint32(40, samples.length * 2, true);
+	for (let i = 0; i < samples.length; i++) {
+		const sample = Math.max(-1, Math.min(1, samples[i]));
+		view.setInt16(44 + i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+	}
+	return bytes;
+}
+function bytesToBase64(bytes) {
+	let text = "";
+	for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+	return btoa(text);
+}
+//#endregion
+function createSpeechRecording() {
+	let stream = null;
+	let recorder = null;
+	let context = null;
+	let chunks = [];
+	const dispose = async () => {
+		const currentRecorder = recorder;
+		const currentStream = stream;
+		const currentContext = context;
+		recorder = null;
+		stream = null;
+		context = null;
+		chunks = [];
+		if (currentRecorder && currentRecorder.state === "recording") {
+			try { currentRecorder.stop(); } catch {}
+		}
+		if (currentStream) for (const track of currentStream.getTracks()) track.stop();
+		if (currentContext && currentContext.state !== "closed") {
+			try { await currentContext.close(); } catch {}
+		}
+	};
+	const start = async () => {
+		const devices = navigator.mediaDevices;
+		if (!devices || typeof devices.getUserMedia !== "function") throw new Error("当前环境不支持麦克风");
+		if (typeof MediaRecorder === "undefined") throw new Error("当前环境不支持录音");
+		const AudioCtor = window.AudioContext || window.webkitAudioContext;
+		if (typeof AudioCtor !== "function") throw new Error("当前环境不支持录音");
+		try {
+			stream = await devices.getUserMedia({
+				audio: { echoCancellation: true, noiseSuppression: true },
+				video: false
+			});
+			context = new AudioCtor();
+			chunks = [];
+			recorder = new MediaRecorder(stream);
+			recorder.ondataavailable = (event) => { if (event.data && event.data.size > 0) chunks.push(event.data); };
+			recorder.onerror = () => {};
+			recorder.start();
+		} catch (error) {
+			await dispose();
+			throw error;
+		}
+	};
+	const stop = async (maxDurationSeconds = 120) => {
+		if (!recorder || !context || recorder.state !== "recording") {
+			await dispose();
+			throw new Error("没有正在录制");
+		}
+		try {
+			await new Promise((resolve, reject) => {
+				recorder.onstop = () => resolve();
+				recorder.onerror = () => reject(new Error("录音失败"));
+				recorder.stop();
+			});
+			const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+			if (blob.size === 0) throw new Error("没有录到声音");
+			const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+			const effectiveSeconds = Math.min(decoded.duration, maxDurationSeconds);
+			const OfflineCtor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+			if (typeof OfflineCtor !== "function") throw new Error("当前环境不支持音频转换");
+			const offline = new OfflineCtor(1, Math.max(1, Math.floor(effectiveSeconds * 16000)), 16000);
+			const source = offline.createBufferSource();
+			source.buffer = decoded;
+			source.connect(offline.destination);
+			source.start();
+			const rendered = await offline.startRendering();
+			return encodePcm16Wav(rendered.getChannelData(0));
+		} finally {
+			await dispose();
+		}
+	};
+	return { start, stop, dispose };
 }
 const CHAT_CSS = [
 	".dsh-pet-chat{position:fixed;z-index:2147483001;width:160px;max-width:80vw;",
@@ -1150,6 +1370,10 @@ const CHAT_CSS = [
 	".dsh-pet-chat-thumb{position:relative;width:48px;height:48px;border-radius:8px;overflow:hidden;background:rgba(0,0,0,.06)}",
 	".dsh-pet-chat-thumb img{width:100%;height:100%;object-fit:cover;display:block}",
 	".dsh-pet-chat-thumb button{position:absolute;right:0;top:0;width:16px;height:16px;border:0;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font-size:12px;line-height:16px;padding:0;cursor:pointer}",
+	".dsh-pet-chat-hear{display:flex;align-items:center;gap:8px;padding:0 9px 8px}",
+	".dsh-pet-chat-hear-btn{border:1px solid rgba(52,81,178,.28);border-radius:999px;padding:3px 10px;background:#eef2ff;color:#3451b2;font:inherit;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}",
+	".dsh-pet-chat-hear-btn.is-recording{background:#fee2e2;border-color:rgba(220,38,38,.35);color:#b91c1c}",
+	".dsh-pet-chat-hear-status{font-size:11px;color:#6b7280;line-height:1.35;min-width:0;overflow-wrap:anywhere}",
 	".dsh-pet-chat.is-drop{outline:2px dashed rgba(59,130,246,.6);outline-offset:-3px}"
 ].join("");
 /** 输入框宽度自适应参数：初始小宽 → 随文本增宽 → 封顶后折行增高 */
@@ -1206,8 +1430,21 @@ function mountChatDialog(opts) {
 	const err = document.createElement("div");
 	err.className = "dsh-pet-chat-err";
 	err.style.display = "none";
+	const hearBar = document.createElement("div");
+	hearBar.className = "dsh-pet-chat-hear";
+	const hearButton = document.createElement("button");
+	hearButton.type = "button";
+	hearButton.className = "dsh-pet-chat-hear-btn";
+	hearButton.textContent = "按住说话";
+	hearButton.title = "按住开始录音，松开后识别";
+	hearButton.setAttribute("aria-label", "按住说话");
+	const hearStatus = document.createElement("div");
+	hearStatus.className = "dsh-pet-chat-hear-status";
+	hearBar.appendChild(hearButton);
+	hearBar.appendChild(hearStatus);
 	root.appendChild(preview);
 	root.appendChild(input);
+	root.appendChild(hearBar);
 	root.appendChild(err);
 	document.body.appendChild(root);
 
@@ -1289,9 +1526,146 @@ function mountChatDialog(opts) {
 	root.style.top = Math.max(c.y + 4, Math.min(y, c.y + c.h - rr.height - 4)) + "px";
 	let closed = false;
 	let sending = false;
+	const hearUrl = String(baseUrl).replace(/\/chat(?:[?#].*)?$/, "/voice/hear");
+	const hearErrorMessage = (error) => {
+		if (!error) return "未知错误";
+		const name = error.name || "";
+		if (name === "NotAllowedError" || name === "SecurityError") return "没有麦克风权限";
+		if (name === "NotFoundError" || name === "OverconstrainedError") return "未找到麦克风";
+		return String(error.message || error);
+	};
+	let hearing = null;
+	const resetHearUi = () => {
+		hearButton.classList.remove("is-recording");
+		hearButton.textContent = "按住说话";
+		hearButton.removeAttribute("aria-busy");
+		hearStatus.textContent = "";
+	};
+	const showHearError = (message) => {
+		if (closed) return;
+		err.textContent = message;
+		err.style.display = "block";
+	};
+	const cancelHear = async () => {
+		const session = hearing;
+		hearing = null;
+		if (!session) return;
+		session.cancelled = true;
+		if (session.timer !== null) window.clearTimeout(session.timer);
+		session.abort?.abort();
+		try { await session.recorder.dispose(); } catch {}
+		resetHearUi();
+	};
+	const finishHear = async (session) => {
+		if (!session || session.finishing) return;
+		session.finishing = true;
+		if (session.timer !== null) {
+			window.clearTimeout(session.timer);
+			session.timer = null;
+		}
+		session.abort = new AbortController();
+		hearButton.classList.remove("is-recording");
+		hearButton.textContent = "识别中…";
+		hearButton.setAttribute("aria-busy", "true");
+		hearStatus.textContent = "正在识别…";
+		try {
+			const bytes = await session.recorder.stop(120);
+			if (closed || session.cancelled) return;
+			const response = await fetch(hearUrl, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ audio: bytesToBase64(bytes) }),
+				signal: session.abort.signal
+			});
+			const data = await response.json().catch(() => null);
+			if (closed || session.cancelled) return;
+			if (!response.ok || !data || data.ok !== true) {
+				const prefix = data?.reason === "unsupported" ? "语音识别暂不可用：" : "语音识别失败：";
+				showHearError(prefix + (data?.message || data?.reason || ("HTTP " + response.status)));
+				return;
+			}
+			const text = typeof data.text === "string" ? data.text.trim() : "";
+			if (!text) {
+				showHearError("没有识别到语音");
+				return;
+			}
+			err.style.display = "none";
+			input.value = input.value ? input.value.replace(/\s*$/, " ") + text : text;
+			input.dispatchEvent(new Event("input"));
+			input.focus();
+		} catch (error) {
+			if (!closed && !session.cancelled) {
+				showHearError("语音识别失败：" + (error?.name === "AbortError" ? "已取消" : (error?.message || error)));
+			}
+		} finally {
+			if (hearing === session) hearing = null;
+			if (!closed) resetHearUi();
+		}
+	};
+	const beginHear = async (pointerId) => {
+		if (closed || sending || hearing) return;
+		err.style.display = "none";
+		const session = {
+			recorder: createSpeechRecording(),
+			pointerId,
+			started: false,
+			released: false,
+			cancelled: false,
+			finishing: false,
+			timer: null,
+			abort: null
+		};
+		hearing = session;
+		hearButton.classList.add("is-recording");
+		hearButton.textContent = "松开结束";
+		hearButton.setAttribute("aria-busy", "true");
+		hearStatus.textContent = "正在请求麦克风…";
+		try {
+			await session.recorder.start();
+			if (closed || session.cancelled || session.released) {
+				session.cancelled = true;
+				try { await session.recorder.dispose(); } catch {}
+				if (hearing === session) hearing = null;
+				if (!closed) resetHearUi();
+				return;
+			}
+			session.started = true;
+			hearStatus.textContent = "正在录音…松开结束";
+			session.timer = window.setTimeout(() => { void finishHear(session); }, 120000);
+		} catch (error) {
+			if (hearing === session) hearing = null;
+			if (!closed && !session.cancelled) {
+				resetHearUi();
+				showHearError("语音输入不可用：" + hearErrorMessage(error));
+			}
+		}
+	};
+	const onHearPointerDown = (event) => {
+		if (closed || sending || hearing) return;
+		if (event.pointerType === "mouse" && event.button !== 0) return;
+		event.preventDefault();
+		try { hearButton.setPointerCapture(event.pointerId); } catch {}
+		void beginHear(event.pointerId);
+	};
+	const onHearPointerUp = (event) => {
+		const session = hearing;
+		if (!session || session.pointerId !== event.pointerId) return;
+		if (!session.started) {
+			session.released = true;
+			return;
+		}
+		if (!session.finishing) void finishHear(session);
+	};
+	hearButton.addEventListener("pointerdown", onHearPointerDown);
+	window.addEventListener("pointerup", onHearPointerUp);
+	window.addEventListener("pointercancel", onHearPointerUp);
 	const close = () => {
 		if (closed) return;
 		closed = true;
+		void cancelHear();
+		hearButton.removeEventListener("pointerdown", onHearPointerDown);
+		window.removeEventListener("pointerup", onHearPointerUp);
+		window.removeEventListener("pointercancel", onHearPointerUp);
 		document.removeEventListener("mousedown", onDocPointerDown, true);
 		document.removeEventListener("keydown", onDocKeyDown, true);
 		root.remove();
@@ -1309,7 +1683,7 @@ function mountChatDialog(opts) {
 	document.addEventListener("mousedown", onDocPointerDown, true);
 	document.addEventListener("keydown", onDocKeyDown, true);
 	const doSend = () => {
-		if (closed || sending) return;
+		if (closed || sending || hearing) return;
 		const text = input.value.trim();
 		if ((!text && pendingImages.length === 0) || sending) return;
 		sending = true;
@@ -1317,6 +1691,7 @@ function mountChatDialog(opts) {
 		const images = pendingImages.map(({ name, mime, data }) => ({ name, mime, data }));
 		sendChat(withPet, text, images).then((state) => {
 			if (state.ok) {
+				if (state.voice === true) void playReplyVoiceWithBase(state.text, baseUrl);
 				close();
 				if (onSent) onSent();
 			} else {
@@ -1943,7 +2318,8 @@ function readSay(leaf$1) {
 		image: typeof d.image === "string" ? d.image : void 0,
 		url: typeof d.url === "string" ? d.url : void 0,
 		duration: typeof d.duration === "number" && Number.isFinite(d.duration) && d.duration >= 0 ? d.duration : void 0,
-		anim: typeof d.anim === "boolean" ? d.anim : void 0
+		anim: typeof d.anim === "boolean" ? d.anim : void 0,
+		voice: d.voice === true
 	};
 }
 function readWorkStatus(leaf$1) {
@@ -2158,6 +2534,7 @@ exports.isDesktopVisible = isDesktopVisible
 exports.isEventAnim = isEventAnim
 exports.isNoMirrorAnimation = isNoMirrorAnimation
 exports.isWebVisible = isWebVisible
+exports.isVoiceBusyForText = isVoiceBusyForText
 exports.landingSquash = landingSquash
 exports.memeImageUrl = memeImageUrl
 exports.mountChatDialog = mountChatDialog
@@ -2220,6 +2597,7 @@ exports.trimTrail = trimTrail
 exports.truncate = truncate
 exports.urgentWindow = urgentWindow
 exports.whisperBubbleView = whisperBubbleView
+exports.whenVoiceIdle = whenVoiceIdle
 exports.windowsHandler = windowsHandler
 return exports;
 })({});
