@@ -17,6 +17,7 @@ import { createMemoryBlockStore } from "./memory-blocks.js";
 import { createStructuredSummaryWorker } from "./memory-summary.js";
 import { prepareStructuredContext } from "./memory-context.js";
 import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from "./memory-tools.js";
+import { createChatMemoryStore, parseTimestampList } from "./memory-chat-store.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
 
@@ -5497,9 +5498,10 @@ const buildQqInput = async (packet) => {
 
 /**
  * 主人白名单私聊与桌面聊天共用 memory.json。
- * 用 dsh-pet 现有的 withMemoryLock 串行，避免和桌面 /chat 并发写坏。
+ * 记忆的读取快照与写回各占一次短锁；模型生成不在锁内，删除/清空可随时插入，
+ * 生成结束写回时用删除代数判断本轮是否已被删除/清空。
  */
-const chatWithPetShared = async (petId, text, images = [], imagePaths = [], videos = []) => withMemoryLock(async () => {
+const chatWithPetShared = async (petId, text, images = [], imagePaths = [], videos = []) => {
     const cfg = readAllConfig(configPaths);
     const found = findPetInstance(cfg, petId);
     if (!found) throw new Error("没有这只桌宠：" + petId);
@@ -5524,35 +5526,55 @@ const chatWithPetShared = async (petId, text, images = [], imagePaths = [], vide
         imageList = [...imageList, prepared.attachment];
         chatText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里；请直接看图回答，不要输出 [[video_storyboard: ...]] 标记。";
     }
-    const mem = await readMemory();
-    const bucket = mem[found.entry] ?? (mem[found.entry] = {});
-    const entry = bucket[petId] ?? (bucket[petId] = { messages: [] });
-    if (!Array.isArray(entry.messages)) entry.messages = [];
-    const chatContext = await buildChatContext({
-        system,
-        history: entry.messages,
-        currentText: chatText,
-        images: imageList,
-        found,
-        petId,
-        scope: "owner-private",
-        memoryScopes: ["owner"]
+    const snapshot = await withMemoryLock(async () => {
+        const mem = await readMemory();
+        const bucket = mem[found.entry];
+        const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
+        const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
+        const epochAtStart = memoryData.captureEpoch(found.entry, petId);
+        const chatContext = await buildChatContext({
+            system,
+            history,
+            currentText: chatText,
+            images: imageList,
+            found,
+            petId,
+            scope: "owner-private",
+            memoryScopes: ["owner"]
+        });
+        return { epochAtStart, chatContext };
     });
+    const chatContext = snapshot.chatContext;
     const generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool: [], images: imageList, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
     if (!generated.ok) throw new Error(generated.message ?? generated.reason);
     const final = finalizeEmojiReply(generated.text, text);
     const now = Date.now();
-    entry.messages.push({
+    const userMessage = {
         role: "user",
         content: withMessageTime(text, now),
         ts: now,
         source,
         ...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
+    };
+    const assistantMessage = {
+        role: "assistant",
+        content: final.text,
+        ts: now,
+        source,
+        ...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
+        ...(typeof generated.action === "string" && generated.action ? { action: generated.action } : {})
+    };
+    const committed = await memoryData.commitTurn({
+        entry: found.entry,
+        petId,
+        epochAtStart: snapshot.epochAtStart,
+        messages: [userMessage, assistantMessage]
     });
-    entry.messages.push({ role: "assistant", content: final.text, ts: now, source });
-    await writeMemory(mem);
+    if (!committed.persisted) {
+        console.log("[dsh-pet] QQ 对话生成期间历史被删除/清空，跳过写回 pet=" + petId);
+    }
     return { text: final.text, emoji: final.emoji, voice: final.voice };
-});
+};
 
 /** 用 DSH 传来的 QQ history 生成回复；不写 dsh-pet 的 memory.json，不弹桌面气泡。 */
 const chatWithPetQQ = async (petId, text, history, images = [], scopeInfo = {}, videos = []) => {
@@ -5786,6 +5808,16 @@ ctx.effect(() => {
 		chatQueue = run.then(() => void 0, () => void 0);
 		return run;
 	};
+	/**
+	 * 对话记忆数据层：删除代数、按轮删除、清空、重置、孤儿历史清理。
+	 * 本地对话和 QQ 主人私聊共用同一个实例（因此共用删除代数）。
+	 */
+	const memoryData = createChatMemoryStore({
+		readMemory,
+		writeMemory,
+		withLock: withMemoryLock,
+		blockStore: memoryBlockStore
+	});
 	/** 某宠物的最终人设 system：**实例级** `pets[].whisperPrompt` 优先，没写回落到所属条目
 	*  （写在该条目 `pets` 里的实例 → 那个条目；主配置的实例 → `main`）的 whisperPrompt（合并器已填默认）。
 	*  拼装本身在 ./persona（纯函数、有单测）：人设正文 + 一句名字声明（name，缺失已按 id）+ 一行时间背景
@@ -5847,10 +5879,11 @@ ctx.effect(() => {
 		};
 	};
 	/** 与某只宠物对话：截取最近记忆 → 生成回复 → 写入记忆 → 把回复写进 S 的 pets.<id>.say。
-	*  供 POST /chat（动作端点）与 /chat 命令共用同一条路径（锁内读写，防两端交错写盘）。
+	*  供 POST /chat（动作端点）与 /chat 命令共用同一条路径。记忆快照和写回各占一次短锁，
+	*  模型生成不在锁内；删除/清空/重置通过删除代数让生成中的本轮放弃写回。
 	*  配图（chatImageEnabled 开启时）：把表情包清单交给模型按语境选一张，命中池内才随回复写回。
 	*  成功**带回回复文本**（与同时写进叶子的那份完全相同）——调用方拿到就不必再拉一拍 /state。 */
-	const chatWithPet = async (petId, text, options = {}) => withMemoryLock(async () => {
+	const chatWithPet = async (petId, text, options = {}) => {
 		const cfg = readAllConfig(configPaths);
 		const found = findPetInstance(cfg, petId);
 		if (!found) return {
@@ -5897,19 +5930,25 @@ ctx.effect(() => {
 			chatText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里；请直接看图回答，不要输出 [[video_storyboard: ...]] 标记。";
 		}
 		const pool = found.conf.chatImageEnabled === true ? limitPool(readMemePool(found.conf.memes, memeDirsFor(found.entry)), Number(found.conf.chatImageLimit)) : [];
-		const mem = await readMemory();
-		const bucket = mem[found.entry] ?? (mem[found.entry] = {});
-		const entry = bucket[petId] ?? (bucket[petId] = { messages: [] });
-		const chatContext = await buildChatContext({
-			system,
-			history: entry.messages,
-			currentText: chatText,
-			images: localImages,
-			found,
-			petId,
-			scope: "local",
-			memoryScopes: ["owner"]
+		const snapshot = await withMemoryLock(async () => {
+			const mem = await readMemory();
+			const bucket = mem[found.entry];
+			const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
+			const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
+			const epochAtStart = memoryData.captureEpoch(found.entry, petId);
+			const chatContext = await buildChatContext({
+				system,
+				history,
+				currentText: chatText,
+				images: localImages,
+				found,
+				petId,
+				scope: "local",
+				memoryScopes: ["owner"]
+			});
+			return { epochAtStart, chatContext };
 		});
+		const chatContext = snapshot.chatContext;
 		let generated;
 		const wantsScreen = needsScreenCapture(userText);
 		if (wantsScreen) {
@@ -5931,22 +5970,33 @@ ctx.effect(() => {
 		if (!generated.ok) return generated;
 		const final = finalizeEmojiReply(generated.text, userText);
 		const now = Date.now();
-		entry.messages.push({
+		const userMessage = {
 			role: "user",
 			content: withMessageTime(userText, now),
 			ts: now,
 			source,
 			...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
-		});
+		};
 		// 助手回复不存时间戳（避免模型模仿出 "[MM-DD HH:MM:SS]" 前缀，见 5326 处说明）
-		entry.messages.push({
+		const assistantMessage = {
 			role: "assistant",
 			content: final.text,
 			ts: now,
-			source
+			source,
+			...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
+			...(typeof generated.action === "string" && generated.action ? { action: generated.action } : {})
+		};
+		const committed = await memoryData.commitTurn({
+			entry: found.entry,
+			petId,
+			epochAtStart: snapshot.epochAtStart,
+			messages: [userMessage, assistantMessage]
 		});
-		await writeMemory(mem);
-		void maybeRecordPrecious(petId, userText, final.text).catch((error) => console.warn("[dsh-pet] 珍贵对话记录失败：" + (error?.message ?? error)));
+		if (committed.persisted) {
+			void maybeRecordPrecious(petId, userText, final.text).catch((error) => console.warn("[dsh-pet] 珍贵对话记录失败：" + (error?.message ?? error)));
+		} else {
+			console.log("[dsh-pet] 生成期间历史被删除/清空，跳过写回 pet=" + petId);
+		}
 		const pic = final.emoji ? { url: final.emoji.url } : generated.image ? { image: generated.image } : {};
 		state.writePet(petId, "say", { text: final.text, ...pic, voice: final.voice === true });
 		return {
@@ -5957,7 +6007,7 @@ ctx.effect(() => {
 			...(generated.image && !final.emoji ? { image: generated.image } : {}),
 			...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
 		};
-	});
+	};
 	/**
 	* 当前生效宠物列表 = readAllConfig 成品拍平（main + 文件宠物全部条目；合并器已保证 id 唯一、
 	* 字段填满），命令与桌面模式都从这里取。
@@ -7531,8 +7581,66 @@ if (rest === "diary") {
 				obj: { ok: true, pet: who.petId, entry: who.entry, length: system.length, system }
 			};
 		}
+		if (rest === "chat/memory") {
+			if (method !== "GET" && method !== "DELETE") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			try {
+				const cfg = readAllConfig(configPaths);
+				const isKnownPet = (petId) => Boolean(findPetInstance(cfg, petId));
+				if (method === "DELETE") {
+					const result = await memoryData.deleteOrphans(isKnownPet);
+					return {
+						kind: "json",
+						status: 200,
+						obj: { ok: true, ...result }
+					};
+				}
+				const orphans = await memoryData.orphanHistory(isKnownPet);
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, orphans }
+				};
+			} catch (e) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: false, reason: "generate-error", message: e instanceof Error ? e.message : String(e) }
+				};
+			}
+		}
+		if (rest === "chat/reset") {
+			if (method !== "POST") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			try {
+				const who = requirePet(url.searchParams, () => readAllConfig(configPaths), { surface: false });
+				if (!who.ok) return who.res;
+				const result = await memoryData.resetMemory({
+					entry: who.entry,
+					petId: who.petId,
+					scopes: ["owner"]
+				});
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, ...result }
+				};
+			} catch (e) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: false, reason: "generate-error", message: e instanceof Error ? e.message : String(e) }
+				};
+			}
+		}
 		if (rest === "chat") {
-			if (method !== "GET" && method !== "POST") return {
+			if (method !== "GET" && method !== "POST" && method !== "DELETE") return {
 				kind: "json",
 				status: 405,
 				obj: { error: "method not allowed" }
@@ -7554,6 +7662,19 @@ if (rest === "diary") {
 					roundsOverride = n;
 				}
 				let cfgCache;
+				let deleteTs = null;
+				if (method === "DELETE") {
+					deleteTs = parseTimestampList(url.searchParams.getAll("ts"));
+					if (deleteTs === null) return {
+						kind: "json",
+						status: 200,
+						obj: {
+							ok: false,
+							reason: "bad-request",
+							message: "ts 必须是非负整数（毫秒时间戳）"
+						}
+					};
+				}
 				const cfg = () => cfgCache ?? (cfgCache = readAllConfig(configPaths));
 				const who = requirePet(url.searchParams, cfg, { surface: method === "POST" });
 				if (!who.ok) return who.res;
@@ -7572,6 +7693,31 @@ if (rest === "diary") {
 							messages,
 							rounds
 						}
+					};
+				}
+				if (method === "DELETE") {
+					if (deleteTs !== null && deleteTs.length > 0) {
+						const result = await memoryData.deleteRounds({
+							entry: who.entry,
+							petId: petId$1,
+							tsList: deleteTs,
+							scopes: ["owner"]
+						});
+						return {
+							kind: "json",
+							status: 200,
+							obj: { ok: true, ...result }
+						};
+					}
+					const result = await memoryData.clearHistory({
+						entry: who.entry,
+						petId: petId$1,
+						scopes: ["owner"]
+					});
+					return {
+						kind: "json",
+						status: 200,
+						obj: { ok: true, ...result }
 					};
 				}
 				if (method === "POST") {

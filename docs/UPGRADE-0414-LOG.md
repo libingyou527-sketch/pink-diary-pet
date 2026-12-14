@@ -14,15 +14,15 @@
 备份根目录：
 
 ```text
-C:\Users\lby16\.dsh\xilian\backups\upgrade-0414-20261214-221752
+~/.dsh/xilian/backups/upgrade-0414-20261214-221752
 ```
 
 已备份：
 
 - `xilian-pet/` ← `~/.dsh/xilian/pet`
 - `xilian-tts/` ← `~/.dsh/xilian/tts`
-- `diary/` ← `E:\xu‘s  pink diary`
-- `pictures/` ← `E:\xu‘s picture`（图片被记忆引用，额外备份）
+- `diary/` ← `pink-diary-pet.json` 中 `diaryDir` 指向的日记目录
+- `pictures/` ← `pink-diary-pet.json` 中 `pictureDir` 指向的图片目录（图片被记忆引用，额外备份）
 - `qqbot/pet-qq-memory.json`、其历史备份文件
 
 关键文件哈希校验（`memory.json`、`context-blocks.json`、`main-config.jsonc`、
@@ -37,7 +37,7 @@ git：
 
 推送：暂未完成（GitHub 连接被重置）；网络恢复后补推分支与 tag。
 
-### 门禁 2–4 · 运行验证（进行中）
+### 门禁 2–4 · 运行验证（已完成）
 
 2026-12-14 22:18（第一次重启后）：
 
@@ -57,9 +57,12 @@ git：
 
 - [x] 用户第一次重启 DSH Desktop
 - [x] boot log 出现 `apply ok`，无新增 0.3.0 API 报错
-- [ ] 重启加载路由 auth 兼容修复后，`/dsh-pet-7340/config` 返回 200
-- [ ] 冒烟：桌宠出现、右键菜单、本地对话、QQ 主人私聊、语音/表情
-- [ ] 门禁通过后开始迭代一
+- [x] 重启加载路由 auth 兼容修复后，`/dsh-pet-7340/config` 返回 200
+- [x] 冒烟：桌宠出现、右键菜单、本地对话、QQ 主人私聊、语音/表情（用户 2026-12-14 22:28 确认正常）
+
+2026-12-14 22:24（第二次重启后）：`~/.dsh/xilian-boot.log` 新进程 `pid 17428` 显示
+`apply ok (sync)`；本机探测 `/dsh-pet-7340/config`、`/dsh-pet-7340/state`、
+`/dsh-pet-memory`、`/xu-diary/entries`、`/dsh-tts-api/gsv-status` 均返回 200。
 
 ---
 
@@ -67,8 +70,55 @@ git：
 
 | 迭代 | 状态 | commit | tag | 备注 |
 |---|---|---|---|---|
-| 迭代一 · 记忆数据层 | 未开始（门禁中） | — | — | |
+| 迭代一 · 记忆数据层 | 实现与单测完成，待重启冒烟 | 待提交 | 待打 tag | 见下方“迭代一” |
 | 迭代二 · 接口骨架 | 未开始 | — | — | |
 | 迭代三 · 语音增强 + 侧栏面板 | 未开始 | — | — | |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
+
+---
+
+## 迭代一 · 记忆数据层（进行中）
+
+### 改动文件
+
+- `packages/core/lib/memory-blocks.js`：block 增加 `invalidated` / `invalidatedAt` /
+  `invalidatedReason`；新增 `invalidateByTimestamps`、`invalidateScope`、`deleteScope`；
+  `list` / `get` / `search` / `decompress` / `indexText` 默认只读取有效 block。
+- `packages/core/lib/memory-chat-store.js`（新增）：删除代数、按轮删除、清空、重置、
+  orphan 查询/清理；所有方法通过 `withLock` 串行，`commitTurn` 写回前校验删除代数。
+- `packages/core/lib/index.js`：
+  - 本地对话与 QQ 主人私聊共用 `memoryData`（同一删除代数）；模型生成移到记忆锁外，
+    读取快照与写回各占一次短锁。
+  - 助手消息写回新增 `meme`（`generated.image`）、`action`（`generated.action`）；
+    用户消息继续沿用现有 `images` 引用字段；旧消息缺字段不迁移、不报错。
+  - 新增 HTTP 接口（复用现有前缀）：
+    - `DELETE /dsh-pet-7340/chat?pet=<id>[&ts=<ms>&ts=...]`：按轮删除；不带 `ts` 为整体清空。
+    - `POST /dsh-pet-7340/chat/reset?pet=<id>`：显式重置记忆（清消息 + 删除 owner scope blocks）。
+    - `GET /dsh-pet-7340/chat/memory`：列出已删宠物的残留历史（只给条数/最后时间）。
+    - `DELETE /dsh-pet-7340/chat/memory`：清理残留历史。
+- `tests/memory-chat-store.test.mjs`（新增）：记忆数据层测试。
+
+### 语义
+
+- 删除一轮：只删除 memory.json 中共享同一个 `ts` 的两条消息；blocks 中含该 `ts`
+  的块整体标记 `invalidated`，检索/解压立即不可见（即使 memory.json 中原始消息已不存在）。
+- 整体清空：删除该宠物的原始消息；owner scope 的 blocks 留在磁盘上但标记来源失效。
+- 显式重置：在清空的基础上物理删除 owner scope 的 blocks；其他 scope 不受影响。
+- 删除代数：本地对话与 QQ 主人私聊共用同一 owner/pet 键；生成期间删除/清空/重置后，
+  生成结果正常返回，但本轮不写入 memory.json。
+- 删除不改 token 统计，不删除 `pictures/` 文件；旧图片仍按原引用可读。
+
+### 测试结果
+
+- 新增测试：8 项全部通过（时间戳校验/成对删除、压缩块中轮次删除后检索不到旧原文、
+  仅存在于 block 的轮次失效、清空保留失效 blocks 与重置删除 blocks、其他 scope 不动、
+  本地与 QQ 生成期间删除不写回、清空/重置取消在途写回、orphan 清理、旧消息兼容与新字段持久化）。
+- 既有测试：`memory-blocks.test.mjs` 4 项、`diary-tools.test.mjs` 4 项全部通过（合计 16/16）。
+- 命令：`node --test tests/memory-blocks.test.mjs tests/memory-chat-store.test.mjs tests/diary-tools.test.mjs`
+- JS 语法检查通过（`node --check`）；仓库 `verify` 仍有历史隐私告警（不在本次范围）。
+
+### 待完成
+
+- [ ] 重启 DSH 加载迭代一代码并冒烟（本地对话仍需可用、QQ 主人私聊可用、boot log 无新增报错）
+- [ ] 冒烟通过后独立 commit + tag

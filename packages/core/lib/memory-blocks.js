@@ -34,6 +34,11 @@ function normalizeMessage(message) {
     };
 }
 
+/** A block whose source messages were deleted/cleared is kept on disk but is no longer retrievable. */
+function isInvalidated(block) {
+    return Boolean(block && (block.invalidated === true || Number(block.invalidatedAt) > 0));
+}
+
 function keywordsOf(messages) {
     const counts = new Map();
     for (const message of messages) {
@@ -99,16 +104,19 @@ export function createMemoryBlockStore({ filePath }) {
         return run;
     };
 
-    const list = async (scopes) => {
+    const list = async (scopes, options = {}) => {
         const ledger = await load();
         const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
-        return ledger.blocks.filter((block) => allowed.has(block.scope));
+        return ledger.blocks.filter((block) =>
+            allowed.has(block.scope) && (options.includeInvalid === true || !isInvalidated(block)));
     };
 
-    const get = async (blockId, scopes) => {
+    const get = async (blockId, scopes, options = {}) => {
         const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
         const ledger = await load();
-        return ledger.blocks.find((block) => block.id === blockId && allowed.has(block.scope)) ?? null;
+        return ledger.blocks.find((block) =>
+            block.id === blockId && allowed.has(block.scope) &&
+            (options.includeInvalid === true || !isInvalidated(block))) ?? null;
     };
 
     const create = async ({ scope, messages, topic, summary, keywords, tier = 1, parentBlockIds = [], status = "pending" }) => {
@@ -148,6 +156,61 @@ export function createMemoryBlockStore({ filePath }) {
         }
         await persist();
         return block;
+    };
+
+    const markInvalidated = (block, reason) => {
+        block.invalidated = true;
+        block.invalidatedAt = Number(block.invalidatedAt) || Date.now();
+        block.invalidatedReason = String(reason || "source-invalid");
+    };
+
+    /**
+     * Mark every valid block containing any of the given message timestamps as
+     * source-invalid. Whole-block invalidation is intentional: removing one
+     * round from a summarized block could make its summary lie about the source.
+     */
+    const invalidateByTimestamps = async ({ scopes, ts, reason = "history-delete" }) => {
+        const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
+        const wanted = new Set((Array.isArray(ts) ? ts : [ts]).map(Number).filter(Number.isFinite));
+        if (wanted.size === 0 || allowed.size === 0) return { invalidated: 0, blockIds: [] };
+        const ledger = await load();
+        const blockIds = [];
+        for (const block of ledger.blocks) {
+            if (!allowed.has(block.scope) || isInvalidated(block)) continue;
+            const raw = Array.isArray(block.rawMessages) ? block.rawMessages : [];
+            if (!raw.some((message) => wanted.has(Number(message?.ts)))) continue;
+            markInvalidated(block, reason);
+            blockIds.push(block.id);
+        }
+        if (blockIds.length > 0) await persist();
+        return { invalidated: blockIds.length, blockIds };
+    };
+
+    /** Mark all currently valid blocks in the allowed scopes as source-invalid. */
+    const invalidateScope = async ({ scopes, reason = "history-clear" }) => {
+        const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
+        if (allowed.size === 0) return { invalidated: 0, blockIds: [] };
+        const ledger = await load();
+        const blockIds = [];
+        for (const block of ledger.blocks) {
+            if (!allowed.has(block.scope) || isInvalidated(block)) continue;
+            markInvalidated(block, reason);
+            blockIds.push(block.id);
+        }
+        if (blockIds.length > 0) await persist();
+        return { invalidated: blockIds.length, blockIds };
+    };
+
+    /** Physically remove every block in the allowed scopes (the explicit "reset memory" path). */
+    const deleteScope = async ({ scopes }) => {
+        const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
+        if (allowed.size === 0) return { removed: 0, blockIds: [] };
+        const ledger = await load();
+        const removed = ledger.blocks.filter((block) => allowed.has(block.scope));
+        if (removed.length === 0) return { removed: 0, blockIds: [] };
+        ledger.blocks = ledger.blocks.filter((block) => !allowed.has(block.scope));
+        await persist();
+        return { removed: removed.length, blockIds: removed.map((block) => block.id) };
     };
 
     const buildDocs = async (scopes) => {
@@ -223,6 +286,9 @@ export function createMemoryBlockStore({ filePath }) {
         search,
         decompress,
         indexText,
-        buildDocs
+        buildDocs,
+        invalidateByTimestamps,
+        invalidateScope,
+        deleteScope
     };
 }
