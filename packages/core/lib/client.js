@@ -6527,7 +6527,7 @@ function injectSidebarChatCss() {
 
 //#region sidebar-chat-ui
 function makeSidebarChatPanel(rt) {
-	const { useState, useEffect, useRef } = rt;
+	const { useState, useEffect, useRef, t } = rt;
 	// `rt.h` is react/jsx-runtime's `jsx(type, props, maybeKey)`: its third
 	// argument is a key, never children. Normalize the three-argument form
 	// used below so every render tree actually carries its children.

@@ -23,7 +23,6 @@ const uiEnd = clientSource.indexOf("//#endregion", uiStart);
 assert.notEqual(uiStart, -1, "client.js must keep the sidebar-chat-ui region");
 assert.notEqual(uiEnd, -1, "client.js must close the sidebar-chat-ui region");
 const buildSidebarChatPanel = new Function(
-    "t",
     "flattenConfigPets",
     "sendChat",
     "playReplyVoice",
@@ -171,7 +170,7 @@ test("sidebar chat copy exists in both languages and keeps the history-view sema
     assert.match(clientSource, /registerSidebarChatTab\(ctx, \{/);
 });
 
-test("sidebar chat component renders children through jsx-runtime props", () => {
+test("sidebar chat component gets locale from its runtime and renders children through jsx-runtime props", () => {
     const states = [
         [{ id: "main", name: "絮" }],
         "main",
@@ -191,7 +190,6 @@ test("sidebar chat component renders children through jsx-runtime props", () => 
     let stateIndex = 0;
     let refCount = 0;
     const makePanel = buildSidebarChatPanel(
-        (key) => key,
         () => [],
         async () => ({ ok: false }),
         async () => {}
@@ -208,7 +206,8 @@ test("sidebar chat component renders children through jsx-runtime props", () => 
         useRef(initial) {
             refCount += 1;
             return { current: initial };
-        }
+        },
+        t: (key) => key
     });
     const tree = Panel();
     const textOf = (node) => {
