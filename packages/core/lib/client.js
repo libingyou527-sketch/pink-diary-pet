@@ -2900,7 +2900,33 @@ const zh = {
 	uninstallStep1: "1. 先退出 DSH（桌面宠物随之退出）；不要在桌宠运行时删除上面的文件。",
 	uninstallStep2: "2. 卸载插件本体（终端执行，会同时从 profile 的 bundle 层移除）：",
 	uninstallStep3: "3. 按需删除上面的位置：缓存类删了无影响；「插件用户数据」删了会丢配置与对话记忆（想保留就先备份其中的 main-config.jsonc）。",
-	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet"
+	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet",
+	sidebarChatTitle: "桌宠对话",
+	sidebarChatGuide: "查看、删除桌宠的本地对话历史，或直接和桌宠聊天。",
+	sidebarChatHistoryNote: "显示最近 {n} 轮；由设置页「历史查看条数」决定，不影响模型上下文。",
+	sidebarChatRefresh: "刷新",
+	sidebarChatLoading: "加载中…",
+	sidebarChatNoPets: "还没有可用的桌宠。",
+	sidebarChatNoChat: "还没有对话记录。",
+	sidebarChatNoHistory: "没有可显示的历史（历史查看条数为 0）。可在设置页调整「历史查看条数」。",
+	sidebarChatPetGroup: "桌宠",
+	sidebarChatYou: "你",
+	sidebarChatPetFallback: "桌宠",
+	sidebarChatSelectRound: "选择这一轮",
+	sidebarChatDeleteSelected: "删除所选",
+	sidebarChatClearHistory: "清空历史",
+	sidebarChatConfirmDelete: "删除选中的 {n} 轮？本地消息和关联记忆块会受影响，QQ 对话不受影响。",
+	sidebarChatConfirmClear: "清空这只桌宠的本地对话历史？本地消息会删除、关联记忆块会失效；QQ 对话不受影响。",
+	sidebarChatConfirm: "确认",
+	sidebarChatCancel: "取消",
+	sidebarChatInputLabel: "输入消息",
+	sidebarChatPlaceholder: "和桌宠说点什么…",
+	sidebarChatSend: "发送",
+	sidebarChatSending: "发送中…",
+	sidebarChatLoadFailed: "加载失败：{message}",
+	sidebarChatSendFailed: "发送失败：{message}",
+	sidebarChatDeleteFailed: "删除失败：{message}",
+	sidebarChatClearFailed: "清空失败：{message}"
 };
 const en = {
 	nav: "Pet Config",
@@ -3056,7 +3082,33 @@ const en = {
 	uninstallStep1: "1. Quit DSH first (the desktop pet exits with it); do not delete these files while the pet is running.",
 	uninstallStep2: "2. Remove the plugin itself (run in a terminal; this also drops it from the profile bundle layer):",
 	uninstallStep3: "3. Delete the locations above as needed: cache folders are harmless; deleting \"plugin user data\" loses your config and chat memory (back up main-config.jsonc first if you want to keep it).",
-	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet"
+	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet",
+	sidebarChatTitle: "Pet chat",
+	sidebarChatGuide: "View or delete your pet's local chat history, or chat with your pet directly.",
+	sidebarChatHistoryNote: "Showing the latest {n} rounds; controlled by \"History view rounds\" in Settings and does not affect the model context.",
+	sidebarChatRefresh: "Refresh",
+	sidebarChatLoading: "Loading…",
+	sidebarChatNoPets: "No pets available yet.",
+	sidebarChatNoChat: "No conversations yet.",
+	sidebarChatNoHistory: "No history to show (History view rounds is 0). You can change it in Settings.",
+	sidebarChatPetGroup: "Pets",
+	sidebarChatYou: "You",
+	sidebarChatPetFallback: "Pet",
+	sidebarChatSelectRound: "Select this round",
+	sidebarChatDeleteSelected: "Delete selected",
+	sidebarChatClearHistory: "Clear history",
+	sidebarChatConfirmDelete: "Delete the selected {n} rounds? Local messages and related memory blocks will be affected. QQ conversations are not affected.",
+	sidebarChatConfirmClear: "Clear this pet's local conversation history? Local messages will be deleted and related memory blocks invalidated. QQ conversations are not affected.",
+	sidebarChatConfirm: "Confirm",
+	sidebarChatCancel: "Cancel",
+	sidebarChatInputLabel: "Message",
+	sidebarChatPlaceholder: "Say something to your pet…",
+	sidebarChatSend: "Send",
+	sidebarChatSending: "Sending…",
+	sidebarChatLoadFailed: "Failed to load: {message}",
+	sidebarChatSendFailed: "Failed to send: {message}",
+	sidebarChatDeleteFailed: "Failed to delete: {message}",
+	sidebarChatClearFailed: "Failed to clear: {message}"
 };
 function makePetConfigSection(rt) {
 	const { h, useState, useEffect, useRef, useCallback, t } = rt;
@@ -5993,6 +6045,7 @@ function makePetUI(rt) {
 								seq: (sayRef.current[petId]?.seq ?? 0) + 1
 							};
 							setSayTick((t) => t + 1);
+							sidebarChatRefreshEvents.publish(petId);
 						}
 					} else if (path.startsWith("pets.") && path.endsWith(".anim")) {
 						const petId = path.slice(5, -5);
@@ -6278,6 +6331,556 @@ function installSectionNavIcon(target) {
 }
 
 //#endregion
+//#region sidebar-chat-core
+/**
+ * Rightbar pet chat core: route builders, round grouping and the optional
+ * sidebar-tab registration. The panel reads and writes the same owner-local
+ * `/chat` routes as the existing popup, so host memory behavior is unchanged.
+ */
+const SIDEBAR_CHAT_ROUTE = "/dsh-pet-7340/chat";
+const SIDEBAR_CHAT_TAB_ID = "dsh-xilian-core/pet-chat";
+const SIDEBAR_CHAT_TAB_KIND = "xilian-pet-chat";
+function sidebarChatHistoryUrl(petId) {
+	return SIDEBAR_CHAT_ROUTE + "?pet=" + encodeURIComponent(String(petId ?? ""));
+}
+function sidebarChatSendUrl(petId) {
+	return sidebarChatHistoryUrl(petId) + "&surface=any";
+}
+function sidebarChatDeleteUrl(petId, tsList) {
+	const values = Array.isArray(tsList) ? tsList : [];
+	const query = values.map((ts) => "ts=" + encodeURIComponent(String(ts))).join("&");
+	return sidebarChatHistoryUrl(petId) + (query === "" ? "" : "&" + query);
+}
+function groupSidebarChatRounds(messages) {
+	const rounds = [];
+	for (const raw of Array.isArray(messages) ? messages : []) {
+		if (!raw || typeof raw !== "object") continue;
+		const role = raw.role === "user" || raw.role === "assistant" ? raw.role : "";
+		if (role === "" || typeof raw.content !== "string") continue;
+		const numericTs = Number(raw.ts);
+		const ts = Number.isFinite(numericTs) ? numericTs : 0;
+		const item = {
+			role,
+			text: raw.content,
+			ts
+		};
+		const last = rounds[rounds.length - 1];
+		if (last !== void 0 && ts !== 0 && last.ts === ts) {
+			if (role === "user") last.user = item;
+			else last.assistant = item;
+		} else {
+			rounds.push({
+				key: rounds.length + ":" + ts,
+				ts,
+				...(role === "user" ? { user: item } : { assistant: item })
+			});
+		}
+	}
+	return rounds;
+}
+const sidebarChatRefreshEvents = (() => {
+	const listeners = new Set();
+	return {
+		subscribe(listener) {
+			if (typeof listener !== "function") return () => {};
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		publish(petId) {
+			for (const listener of [...listeners]) {
+				try {
+					listener(petId);
+				} catch (error) {
+					console.warn("[dsh-pet] 对话面板刷新通知失败", error);
+				}
+			}
+		}
+	};
+})();
+function registerSidebarChatTab(ctx, options) {
+	const tabs = ctx.get?.("sidebarRightTabs");
+	if (!tabs || typeof tabs.register !== "function") {
+		console.warn("[dsh-pet] 右侧栏不可用：没有 sidebarRightTabs 服务，桌宠对话标签未注册");
+		return () => {};
+	}
+	const disposeType = tabs.register({
+		id: options.id,
+		kind: options.kind,
+		title: options.title,
+		guide: options.guide
+	});
+	let disposeSlot = null;
+	if (ctx.slots && typeof ctx.slots.inject === "function") {
+		disposeSlot = ctx.slots.inject("sidebar.right.pane.tab", function* () {
+			yield ctx.slots.register({
+				name: "sidebar.right.pane.tab",
+				key: options.id,
+				order: 100
+			}, options.component);
+		});
+	}
+	return () => {
+		try {
+			if (typeof disposeSlot === "function") disposeSlot();
+		} catch {}
+		try {
+			if (typeof disposeType === "function") disposeType();
+		} catch {}
+	};
+}
+//#endregion
+
+//#region sidebar-chat-api
+async function sidebarChatLoadPets() {
+	const res = await fetch("/dsh-pet-7340/config", { cache: "no-store" });
+	const merged = await res.json().catch(() => null);
+	if (!res.ok) throw new Error("HTTP " + res.status);
+	if (!merged || typeof merged !== "object" || Array.isArray(merged)) throw new Error("配置响应非法");
+	return flattenConfigPets(merged)
+		.filter((pet) => pet && typeof pet.id === "string" && pet.id.trim() !== "")
+		.map((pet) => ({
+			id: pet.id,
+			name: typeof pet.name === "string" && pet.name.trim() !== "" ? pet.name.trim() : pet.id
+		}));
+}
+async function sidebarChatLoadHistory(petId) {
+	const res = await fetch(sidebarChatHistoryUrl(petId), { cache: "no-store" });
+	const body = await res.json().catch(() => null);
+	if (!res.ok) throw new Error("HTTP " + res.status);
+	if (!body || body.ok !== true) {
+		const detail = typeof body?.message === "string" && body.message ? body.message
+			: typeof body?.reason === "string" && body.reason ? body.reason
+			: "history response invalid";
+		throw new Error(detail);
+	}
+	return {
+		messages: Array.isArray(body.messages) ? body.messages : [],
+		rounds: typeof body.rounds === "number" && Number.isFinite(body.rounds) ? body.rounds : null
+	};
+}
+async function sidebarChatDeleteRounds(petId, tsList) {
+	const res = await fetch(sidebarChatDeleteUrl(petId, tsList), { method: "DELETE" });
+	const body = await res.json().catch(() => null);
+	if (!res.ok) throw new Error("HTTP " + res.status);
+	if (!body || body.ok !== true) {
+		const detail = typeof body?.message === "string" && body.message ? body.message
+			: typeof body?.reason === "string" && body.reason ? body.reason
+			: "delete failed";
+		throw new Error(detail);
+	}
+	return body;
+}
+//#endregion
+
+//#region sidebar-chat-css
+const SIDEBAR_CHAT_CSS = [
+	".dsh-xilian-chat{box-sizing:border-box;display:flex;flex-direction:column;height:100%;min-height:0;gap:8px;padding:12px;color:var(--dsw-alias-label-primary);font:inherit}",
+	".dsh-xilian-chat *{box-sizing:border-box}",
+	".dsh-xilian-chat-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-tabs{display:flex;flex-wrap:wrap;gap:6px;flex:1 1 auto;min-width:0}",
+	".dsh-xilian-chat-tab{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);padding:3px 10px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-tab:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-tab[aria-pressed=true]{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-tab:disabled,.dsh-xilian-chat-btn:disabled,.dsh-xilian-chat-send:disabled{opacity:.55;cursor:default}",
+	".dsh-xilian-chat-meta{flex:0 0 auto;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-btn{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);padding:4px 10px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-btn-danger{color:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary)}",
+	".dsh-xilian-chat-error,.dsh-xilian-chat-confirm{flex:0 0 auto;border-radius:8px;padding:8px;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-error{color:var(--dsw-alias-state-error-primary);border:1px solid var(--dsw-alias-state-error-primary)}",
+	".dsh-xilian-chat-confirm{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-list{display:flex;flex:1 1 auto;flex-direction:column;gap:8px;min-height:0;overflow-y:auto;padding-right:2px}",
+	".dsh-xilian-chat-round{display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px;background:transparent}",
+	".dsh-xilian-chat-check{flex:0 0 auto;margin-top:4px}",
+	".dsh-xilian-chat-messages{display:flex;flex:1 1 auto;flex-direction:column;gap:6px;min-width:0}",
+	".dsh-xilian-chat-msg{display:flex;flex-direction:column;gap:2px;min-width:0}",
+	".dsh-xilian-chat-role{color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4}",
+	".dsh-xilian-chat-text{max-width:100%;border-radius:8px;padding:4px 8px;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-msg.is-user .dsh-xilian-chat-text{align-self:flex-end;background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-msg.is-assistant .dsh-xilian-chat-text{background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-empty{padding:24px 4px;color:var(--dsw-alias-label-secondary);text-align:center;line-height:1.6}",
+	".dsh-xilian-chat-actions{display:flex;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-composer{display:flex;align-items:flex-end;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-input{flex:1 1 auto;min-width:0;min-height:40px;max-height:140px;resize:vertical;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);padding:6px 8px;font:inherit;line-height:1.45}",
+	".dsh-xilian-chat-input::placeholder{color:var(--dsw-alias-label-secondary)}",
+	".dsh-xilian-chat-input:disabled{opacity:.55}",
+	".dsh-xilian-chat-send{flex:0 0 auto;border:1px solid var(--dsw-alias-brand-primary);border-radius:8px;background:transparent;color:var(--dsw-alias-brand-primary);padding:6px 12px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-send:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}"
+].join("");
+function injectSidebarChatCss() {
+	if (typeof document === "undefined") return () => {};
+	const id = "dsh-pet/sidebar-chat";
+	if (document.querySelector("style[data-plugin-css=\"" + id + "\"]") !== null) return () => {};
+	const tag = document.createElement("style");
+	tag.dataset.plugin = "dsh-pet";
+	tag.dataset.pluginCss = id;
+	tag.textContent = SIDEBAR_CHAT_CSS;
+	document.head.appendChild(tag);
+	return () => {
+		if (tag.isConnected) tag.remove();
+	};
+}
+//#endregion
+
+//#region sidebar-chat-ui
+function makeSidebarChatPanel(rt) {
+	const { h, useState, useEffect, useRef } = rt;
+	return function SidebarChatPanel() {
+		const [pets, setPets] = useState([]);
+		const [petId, setPetId] = useState("");
+		const [messages, setMessages] = useState([]);
+		const [configuredRounds, setConfiguredRounds] = useState(null);
+		const [loading, setLoading] = useState(true);
+		const [busy, setBusy] = useState(false);
+		const [sending, setSending] = useState(false);
+		const [error, setError] = useState("");
+		const [selected, setSelected] = useState([]);
+		const [pending, setPending] = useState(null);
+		const [draft, setDraft] = useState("");
+		const aliveRef = useRef(true);
+		const busyRef = useRef(false);
+		const petIdRef = useRef("");
+		const loadSeqRef = useRef(0);
+		const listRef = useRef(null);
+		const reloadRef = useRef(() => {});
+		const text = (key) => String(t(key));
+		const withN = (key, n) => String(t(key, { n }));
+		const failText = (key, error) => String(t(key, { message: error instanceof Error ? error.message : String(error ?? "") }));
+
+		async function reloadHistory(id, options = {}) {
+			const opts = options ?? {};
+			if (!id) {
+				if (!opts.quiet) {
+					setMessages([]);
+					setConfiguredRounds(null);
+					setLoading(false);
+				}
+				return;
+			}
+			const seq = ++loadSeqRef.current;
+			if (!opts.quiet) setLoading(true);
+			try {
+				const data = await sidebarChatLoadHistory(id);
+				if (!aliveRef.current || seq !== loadSeqRef.current || petIdRef.current !== id) return;
+				setMessages(data.messages);
+				setConfiguredRounds(data.rounds);
+				setSelected((prev) => {
+					if (opts.clearSelection) return [];
+					const currentTs = new Set(data.messages.map((message) => message?.ts).filter((ts) => typeof ts === "number"));
+					return prev.filter((ts) => currentTs.has(ts));
+				});
+				setLoading(false);
+			} catch (loadError) {
+				if (!aliveRef.current || seq !== loadSeqRef.current) return;
+				setLoading(false);
+				setError(failText("sidebarChatLoadFailed", loadError));
+			}
+		}
+		reloadRef.current = reloadHistory;
+
+		async function refreshAll(options = {}) {
+			const opts = options ?? {};
+			if (busyRef.current) return;
+			setError("");
+			setLoading(true);
+			try {
+				const nextPets = await sidebarChatLoadPets();
+				if (!aliveRef.current) return;
+				const preferred = opts.preferredPetId ?? petIdRef.current;
+				const nextPetId = nextPets.some((pet) => pet.id === preferred) ? preferred : (nextPets[0]?.id ?? "");
+				petIdRef.current = nextPetId;
+				setPets(nextPets);
+				setPetId(nextPetId);
+				setSelected([]);
+				setPending(null);
+				if (nextPetId !== "") {
+					await reloadHistory(nextPetId, { clearSelection: true });
+				} else {
+					loadSeqRef.current += 1;
+					setMessages([]);
+					setConfiguredRounds(null);
+					setLoading(false);
+				}
+			} catch (loadError) {
+				if (aliveRef.current) {
+					setLoading(false);
+					setError(failText("sidebarChatLoadFailed", loadError));
+				}
+			}
+		}
+
+		useEffect(() => {
+			aliveRef.current = true;
+			void refreshAll({ preferredPetId: "" });
+			const unsubscribe = sidebarChatRefreshEvents.subscribe((changedPetId) => {
+				if (busyRef.current || changedPetId !== petIdRef.current) return;
+				void reloadRef.current(changedPetId, { quiet: true });
+			});
+			return () => {
+				aliveRef.current = false;
+				loadSeqRef.current += 1;
+				unsubscribe();
+			};
+		}, []);
+
+		useEffect(() => {
+			const el = listRef.current;
+			if (el !== null) el.scrollTop = el.scrollHeight;
+		}, [messages]);
+
+		const selectPet = (id) => {
+			if (busyRef.current || id === petIdRef.current || loading) return;
+			setError("");
+			setPending(null);
+			setSelected([]);
+			setMessages([]);
+			setConfiguredRounds(null);
+			petIdRef.current = id;
+			setPetId(id);
+			void reloadHistory(id, { clearSelection: true });
+		};
+		const toggleSelected = (round) => {
+			if (busyRef.current || pending !== null || !(round.ts > 0)) return;
+			setSelected((prev) => prev.includes(round.ts) ? prev.filter((ts) => ts !== round.ts) : [...prev, round.ts]);
+		};
+		const askDelete = () => {
+			if (busyRef.current || selected.length === 0) return;
+			setPending({
+				kind: "delete",
+				ts: selected.slice(),
+				count: selected.length
+			});
+		};
+		const askClear = () => {
+			if (busyRef.current || petIdRef.current === "") return;
+			setPending({ kind: "clear" });
+		};
+		const cancelPending = () => setPending(null);
+		const confirmPending = async () => {
+			const action = pending;
+			if (!action || busyRef.current) return;
+			setPending(null);
+			setError("");
+			busyRef.current = true;
+			setBusy(true);
+			const failureKey = action.kind === "delete" ? "sidebarChatDeleteFailed" : "sidebarChatClearFailed";
+			try {
+				const id = petIdRef.current;
+				await sidebarChatDeleteRounds(id, action.kind === "delete" ? action.ts : []);
+				if (aliveRef.current) setSelected([]);
+				await reloadRef.current(id, { quiet: true, clearSelection: true });
+			} catch (deleteError) {
+				if (aliveRef.current) setError(failText(failureKey, deleteError));
+			} finally {
+				busyRef.current = false;
+				if (aliveRef.current) setBusy(false);
+			}
+		};
+		const doSend = async () => {
+			const id = petIdRef.current;
+			const message = draft.trim();
+			if (id === "" || message === "" || loading || busyRef.current || pending !== null) return;
+			setError("");
+			busyRef.current = true;
+			setBusy(true);
+			setSending(true);
+			let ok = false;
+			try {
+				const result = await sendChat(sidebarChatSendUrl(id), message);
+				if (!aliveRef.current) return;
+				if (!result.ok) {
+					setError(failText("sidebarChatSendFailed", result.message || result.reason));
+					return;
+				}
+				ok = true;
+				if (petIdRef.current === id) setDraft("");
+				if (result.voice === true) void playReplyVoice(result.text);
+			} catch (sendError) {
+				if (aliveRef.current) setError(failText("sidebarChatSendFailed", sendError));
+			} finally {
+				busyRef.current = false;
+				if (aliveRef.current) {
+					setBusy(false);
+					setSending(false);
+				}
+				if (ok && aliveRef.current) await reloadRef.current(id, { quiet: true });
+			}
+		};
+		const onDraftKeyDown = (event) => {
+			if (event.key !== "Enter" || event.shiftKey) return;
+			if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return;
+			event.preventDefault();
+			if (!busyRef.current) void doSend();
+		};
+		const roundItems = groupSidebarChatRounds(messages);
+		const currentPet = pets.find((pet) => pet.id === petId);
+		const petLabel = currentPet?.name || currentPet?.id || text("sidebarChatPetFallback");
+		const locked = busy || pending !== null;
+		const controlsLocked = locked || loading;
+		const noPet = petId === "";
+
+		const roundNode = (round) => {
+			const canSelect = Number.isFinite(round.ts) && round.ts > 0;
+			const checked = selected.includes(round.ts);
+			return h("div", {
+				key: round.key,
+				className: "dsh-xilian-chat-round"
+			}, [
+				h("input", {
+					key: "check",
+					type: "checkbox",
+					className: "dsh-xilian-chat-check",
+					checked,
+					disabled: controlsLocked || !canSelect,
+					onChange: () => toggleSelected(round),
+					"aria-label": text("sidebarChatSelectRound")
+				}),
+				h("div", {
+					key: "messages",
+					className: "dsh-xilian-chat-messages"
+				}, [
+					round.user ? h("div", {
+						key: "user",
+						className: "dsh-xilian-chat-msg is-user"
+					}, [
+						h("div", { key: "role", className: "dsh-xilian-chat-role", children: text("sidebarChatYou") }),
+						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.user.text })
+					]) : null,
+					round.assistant ? h("div", {
+						key: "assistant",
+						className: "dsh-xilian-chat-msg is-assistant"
+					}, [
+						h("div", { key: "role", className: "dsh-xilian-chat-role", children: petLabel }),
+						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.assistant.text })
+					]) : null
+				])
+			]);
+		};
+		let listChildren;
+		if (roundItems.length > 0) listChildren = roundItems.map(roundNode);
+		else if (loading) listChildren = h("div", { key: "loading", className: "dsh-xilian-chat-empty", children: text("sidebarChatLoading") });
+		else if (pets.length === 0) listChildren = h("div", { key: "no-pets", className: "dsh-xilian-chat-empty", children: text("sidebarChatNoPets") });
+		else if (configuredRounds === 0) listChildren = h("div", { key: "no-history", className: "dsh-xilian-chat-empty", children: text("sidebarChatNoHistory") });
+		else listChildren = h("div", { key: "empty", className: "dsh-xilian-chat-empty", children: text("sidebarChatNoChat") });
+
+		return h("div", {
+			className: "dsh-xilian-chat",
+			"aria-busy": String(loading || busy)
+		}, [
+			h("div", { key: "top", className: "dsh-xilian-chat-top" }, [
+				pets.length === 0 ? null : h("div", {
+					key: "tabs",
+					className: "dsh-xilian-chat-tabs",
+					role: "group",
+					"aria-label": text("sidebarChatPetGroup")
+				}, pets.map((pet) => h("button", {
+					key: pet.id,
+					type: "button",
+					className: "dsh-xilian-chat-tab",
+					"aria-pressed": String(pet.id === petId),
+					disabled: controlsLocked,
+					onClick: () => selectPet(pet.id),
+					children: pet.name || pet.id
+				}))),
+				h("button", {
+					key: "refresh",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					disabled: controlsLocked,
+					onClick: () => void refreshAll({}),
+					children: text("sidebarChatRefresh")
+				})
+			]),
+			configuredRounds === null ? null : h("div", {
+				key: "note",
+				className: "dsh-xilian-chat-meta",
+				children: withN("sidebarChatHistoryNote", configuredRounds)
+			}),
+			error === "" ? null : h("div", {
+				key: "error",
+				className: "dsh-xilian-chat-error",
+				role: "alert",
+				children: error
+			}),
+			pending === null ? null : h("div", {
+				key: "confirm",
+				className: "dsh-xilian-chat-confirm",
+				role: "group"
+			}, [
+				h("div", {
+					key: "text",
+					children: pending.kind === "delete" ? withN("sidebarChatConfirmDelete", pending.count) : text("sidebarChatConfirmClear")
+				}),
+				h("div", { key: "buttons", className: "dsh-xilian-chat-bar" }, [
+					h("button", {
+						key: "ok",
+						type: "button",
+						className: "dsh-xilian-chat-btn dsh-xilian-chat-btn-danger",
+						onClick: () => void confirmPending(),
+						children: text("sidebarChatConfirm")
+					}),
+					h("button", {
+						key: "cancel",
+						type: "button",
+						className: "dsh-xilian-chat-btn",
+						onClick: cancelPending,
+						children: text("sidebarChatCancel")
+					})
+				])
+			]),
+			h("div", {
+				key: "list",
+				className: "dsh-xilian-chat-list",
+				ref: listRef
+			}, listChildren),
+			h("div", { key: "actions", className: "dsh-xilian-chat-actions" }, [
+				h("button", {
+					key: "delete",
+					type: "button",
+					className: "dsh-xilian-chat-btn dsh-xilian-chat-btn-danger",
+					disabled: controlsLocked || noPet || selected.length === 0,
+					onClick: askDelete,
+					children: text("sidebarChatDeleteSelected") + (selected.length > 0 ? " (" + selected.length + ")" : "")
+				}),
+				h("button", {
+					key: "clear",
+					type: "button",
+					className: "dsh-xilian-chat-btn dsh-xilian-chat-btn-danger",
+					disabled: controlsLocked || noPet,
+					onClick: askClear,
+					children: text("sidebarChatClearHistory")
+				})
+			]),
+			h("div", { key: "composer", className: "dsh-xilian-chat-composer" }, [
+				h("textarea", {
+					key: "input",
+					className: "dsh-xilian-chat-input",
+					value: draft,
+					rows: 2,
+					maxLength: 2e3,
+					placeholder: text("sidebarChatPlaceholder"),
+					"aria-label": text("sidebarChatInputLabel"),
+					disabled: controlsLocked || noPet,
+					onChange: (event) => setDraft(String(event.target.value ?? "")),
+					onKeyDown: onDraftKeyDown
+				}),
+				h("button", {
+					key: "send",
+					type: "button",
+					className: "dsh-xilian-chat-send",
+					disabled: controlsLocked || noPet || sending || draft.trim() === "",
+					onClick: () => void doSend(),
+					children: sending ? text("sidebarChatSending") : text("sidebarChatSend")
+				})
+			])
+		]);
+	};
+}
+//#endregion
+
 //#region src/client/app.ts
 function makeFactory() {
 	return (require) => {
@@ -6422,6 +7025,67 @@ function makeFactory() {
 					inject: () => ({ t })
 				}, PetConfigSection);
 			});
+			try {
+				const SidebarChatPanel = makeSidebarChatPanel({
+					h,
+					useState,
+					useEffect,
+					useRef,
+					t
+				});
+				const SidebarChatIcon = ({ size = 24 } = {}) => h("svg", {
+					width: size,
+					height: size,
+					viewBox: "0 0 24 24",
+					fill: "none",
+					"aria-hidden": "true"
+				}, [
+					h("path", {
+						key: "bubble",
+						d: "M5.5 5.25h13a2.25 2.25 0 0 1 2.25 2.25v7.5a2.25 2.25 0 0 1-2.25 2.25H11.5l-4.25 3v-3h-1.75a2.25 2.25 0 0 1-2.25-2.25V7.5a2.25 2.25 0 0 1 2.25-2.25Z",
+						stroke: "currentColor",
+						strokeWidth: 1.5,
+						strokeLinejoin: "round"
+					}),
+					h("path", {
+						key: "lines",
+						d: "M7.5 9.25h9M7.5 12.25h6",
+						stroke: "currentColor",
+						strokeWidth: 1.5,
+						strokeLinecap: "round"
+					})
+				]);
+				ctx.effect(() => {
+					const disposeCss = injectSidebarChatCss();
+					let disposeTab = () => {};
+					try {
+						disposeTab = registerSidebarChatTab(ctx, {
+							id: SIDEBAR_CHAT_TAB_ID,
+							kind: SIDEBAR_CHAT_TAB_KIND,
+							title: () => t("sidebarChatTitle"),
+							component: SidebarChatPanel,
+							guide: [{
+								id: "pet-chat",
+								order: 400,
+								title: () => t("sidebarChatTitle"),
+								description: () => t("sidebarChatGuide"),
+								icon: SidebarChatIcon
+							}]
+						});
+					} catch (registerError) {
+						console.error("[dsh-pet] 右侧栏对话面板注册失败（已忽略，不影响启动）：", registerError);
+					}
+					return () => {
+						try {
+							disposeTab();
+						} finally {
+							disposeCss();
+						}
+					};
+				}, "dsh-pet: sidebar chat tab");
+			} catch (initError) {
+				console.error("[dsh-pet] 右侧栏对话面板初始化失败（已忽略，不影响启动）：", initError);
+			}
 		}
 		module.exports = {
 			apply,
