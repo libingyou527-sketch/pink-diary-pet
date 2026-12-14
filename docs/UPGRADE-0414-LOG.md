@@ -37,20 +37,27 @@ git：
 
 推送：暂未完成（GitHub 连接被重置）；网络恢复后补推分支与 tag。
 
-### 门禁 2–4 · 运行验证（等待中）
+### 门禁 2–4 · 运行验证（进行中）
 
-截至开工时（2026-12-14 22:17）检查结果：
+2026-12-14 22:18（第一次重启后）：
 
-- `~/.dsh/xilian-boot.log` 最后一次加载是 `2026-12-14T13:33:36Z`（旧进程），
-  仍报 `ctx.connection.authenticatedUrl is not a function`；
-- `http://127.0.0.1:55148/dsh-pet-7340/config` 返回 404；
-- 说明兼容修复 `fdcdcd8` 尚未通过重启生效，**不能进入迭代一**。
+- `~/.dsh/xilian-boot.log` 出现新进程 `pid 13776` 的 `apply ok (sync)`，无新增 0.3.0 API 报错；
+- `desktop helper startup.log` 出现 `first-frame +44ms`，桌宠窗口进程已启动；
+- `GET /dsh-pet-7340/config` 等探测返回 **401**，不是 404。原因是 DSH 0.3.0 的 WebServer
+  路由默认 `auth: "required"`，而本插件的 QQ 宿主、桌面 Helper、本机管理/冒烟脚本原本按
+  loopback 匿名调用设计；这也会让 QQ 的宿主 TTS 路由因 401 退回直连。
+
+兼容修复（2026-12-14 22:2x）：
+
+- `packages/core/lib/index.js` 新增 loopback-only `localHttpAuth` 选择器，并挂到本插件 8 条
+  WebServer 路由上；loopback Host（且无跨站 Origin）保持升级前匿名行为，远程访问仍要求认证。
+- commit `afc5be9`，tag `compat-030-route-auth-20261214`（需再次重启加载）。
 
 待办：
 
-- [ ] 用户重启 DSH Desktop
-- [ ] boot log 出现 `apply ok`，无新增 0.3.0 API 报错
-- [ ] `/dsh-pet-7340/config` 返回 200
+- [x] 用户第一次重启 DSH Desktop
+- [x] boot log 出现 `apply ok`，无新增 0.3.0 API 报错
+- [ ] 重启加载路由 auth 兼容修复后，`/dsh-pet-7340/config` 返回 200
 - [ ] 冒烟：桌宠出现、右键菜单、本地对话、QQ 主人私聊、语音/表情
 - [ ] 门禁通过后开始迭代一
 
