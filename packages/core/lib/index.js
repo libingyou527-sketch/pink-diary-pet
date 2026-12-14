@@ -7840,10 +7840,55 @@ if (rest === "diary") {
 		}
 		return { url: TTS_AUDIO_PREFIX + "/" + id };
 	};
+	/**
+	 * DSH 0.3.0 起 WebServer 路由默认要求认证（required）。本插件原有的本机调用方
+	 * （QQ 宿主、本地管理/冒烟脚本、桌面 Helper）不带 Cookie；这里只对 loopback Host
+	 * 保持升级前的匿名行为，远程访问仍需认证，带跨站 Origin 的浏览器请求也不放行。
+	 */
+	const localHttpAuth = (request) => {
+		try {
+			const headers = request?.headers;
+			const read = (name) => {
+				if (!headers) return "";
+				if (typeof headers.get === "function") return headers.get(name) ?? "";
+				return headers[name] ?? headers[name.toLowerCase()] ?? headers[name.toUpperCase()] ?? "";
+			};
+			const first = (value) => Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "");
+			const host = first(read("host")).trim();
+			if (!host) return "required";
+			let hostname = host.toLowerCase();
+			if (hostname.startsWith("[")) {
+				const end = hostname.indexOf("]");
+				if (end < 0) return "required";
+				hostname = hostname.slice(1, end);
+			} else {
+				hostname = hostname.split(":")[0];
+			}
+			const loopback = hostname === "localhost" || hostname === "::1" ||
+				hostname === "0:0:0:0:0:0:0:1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+			if (!loopback) return "required";
+			const originRaw = first(read("origin")).trim();
+			if (originRaw && originRaw !== "null") {
+				let originHost = "";
+				try {
+					originHost = new URL(originRaw).hostname.toLowerCase();
+				} catch {
+					return "required";
+				}
+				const originLoopback = originHost === "localhost" || originHost === "::1" ||
+					/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(originHost);
+				if (!originLoopback) return "required";
+			}
+			return "anonymous";
+		} catch {
+			return "required";
+		}
+	};
 	const registerTtsRoutes = () => {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/speak",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { error: "method not allowed" });
@@ -7873,6 +7918,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: TTS_AUDIO_PREFIX,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			const id = decodeURIComponent(String(req.url ?? "").split("?")[0]).slice(TTS_AUDIO_PREFIX.length + 1);
 			const hit = ttsFiles.get(id);
@@ -8005,6 +8051,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-status",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			gsvState.listening = await probeTcp(numOr(readGsvLauncher().port, 9880));
 			sendJson(res, 200, { ...gsvState, settings: readGsvLauncher(), launcherLog: GSV_LAUNCH_LOG });
@@ -8166,6 +8213,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-stop",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { ok: false, error: "use POST" });
@@ -8182,6 +8230,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-start",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { ok: false, error: "use POST" });
@@ -8384,6 +8433,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-pet-memory",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "GET" && req.method !== "HEAD") {
 				sendJson(res, 405, { ok: false, error: "method-not-allowed" });
@@ -8424,6 +8474,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: DIARY_ROUTE,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			try {
 				const url = new URL(req.url ?? "/", "http://localhost");
@@ -8459,6 +8510,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: ROUTE_PREFIX,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			const abort = new AbortController();
 			const onClose = () => abort.abort();
