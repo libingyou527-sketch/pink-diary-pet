@@ -276,6 +276,25 @@ git：
   或 DSH 语音输入详情页完成。
 - 云识别不默认启用；用户显式在 DSH 语音输入设置里选择 DeepSeek 后，本插件才使用云端。
 - 侧栏对话面板、回复动作联动尚未开始。
-- 待确认（2026-12-15 用户询问）：设置页「对话历史条数」当前只限制 `GET /chat` 返回的历史，
-  模型上下文路径仍把完整 `memory.json` 历史交给 `buildChatContext`（超过预算才摘要/截断），
-  与设置文案不一致；是否改为“最近 N 轮原文 + 更早轮次进结构化记忆块”待用户确认。
+- 2026-12-15 用户决定：不改模型上下文逻辑，只把设置页文案与配置说明改成「历史查看条数」，
+  明确只影响历史查看/侧栏显示（见下方小改动记录）。
+
+---
+
+## 2026-12-15 小改动 · 历史查看文案
+
+- 改动：
+  - `packages/core/lib/client.js`：中英文 `chatMemory` 文案改为「历史查看条数 / History view rounds」，
+    hint 说明只影响历史查看/侧栏显示（GET /chat），不影响模型上下文、压缩或结构化记忆；
+    `invalidChatMemory` 同步改词。
+  - `packages/core/src/client/settings.ts`：同步设置页源码文案与注释。
+  - `packages/core/README.md`、`packages/core/assets/config.jsonc`：同步配置说明，纠正原来说
+    `chatMemoryRounds` 会截取模型上下文的描述。
+  - `tests/history-view-copy.test.mjs`：文案回归、配置键与模型/历史路径守卫（共 3 项）。
+- 未改：`packages/core/lib/index.js`（模型上下文、memory.json 读写、压缩/block 逻辑）、
+  配置键 `chatMemoryRounds` 及其值、GET /chat 的 rounds 行为。
+- 验证：`node --test "tests/*.test.mjs"` 共 40 项通过；live GET `/config` 仍为
+  `chatMemoryRounds=5`；live GET `/chat` 在 `rounds=0/1/默认` 下返回 0/2 条、rounds 0/1/5。
+  设置页新文案需刷新/重开 DSH 页面后确认。
+- 配图统一到 emoji 库（用户第一项）：已核对两套逻辑，发现注入/渲染/开关语义冲突，按用户要求
+  暂停未改，等待确认最小路径。
