@@ -624,7 +624,8 @@ function readSay(leaf$1) {
 		image: typeof d.image === "string" ? d.image : void 0,
 		url: typeof d.url === "string" ? d.url : void 0,
 		duration: typeof d.duration === "number" && Number.isFinite(d.duration) && d.duration >= 0 ? d.duration : void 0,
-		anim: typeof d.anim === "boolean" ? d.anim : void 0
+		anim: typeof d.anim === "boolean" ? d.anim : void 0,
+		voice: d.voice === true
 	};
 }
 function readWorkStatus(leaf$1) {
@@ -1426,6 +1427,7 @@ async function sendChat(baseUrl, text, images = [], videos = []) {
 	return { ok: true, text: typeof o.text === "string" ? o.text : "", voice: o.voice === true };
 }
 const VOICE_ENABLED_KEY = "dsh-pet-voice-enabled";
+const NOTIFY_VOICE_ENABLED_KEY = "dsh-pet-voice-notify-enabled";
 const GSV_VOICE = {
 	apiUrl: "http://127.0.0.1:9880",
 	refAudioPath: "D:\\tools\\GPT-SoVITS\\GPT-SoVITS-V2ProPlus-Windows-main\\refs\\cyrene_ref.wav",
@@ -1442,6 +1444,92 @@ const GSV_VOICE = {
 function isVoiceEnabled() {
 	try { return localStorage.getItem(VOICE_ENABLED_KEY) !== "0"; } catch { return true; }
 }
+function isNotifyVoiceEnabled() {
+	try { return localStorage.getItem(NOTIFY_VOICE_ENABLED_KEY) === "1"; } catch { return false; }
+}
+//#region voice-queue
+/**
+* Serialize reply and notification playback across every pet in this page.
+* The queue is deliberately independent of the browser audio element so the
+* server-visible behavior can be timing-tested with stub jobs.
+*/
+function createVoiceQueue(options = {}) {
+	const gapMs = Number.isFinite(options.gapMs) && options.gapMs >= 0 ? options.gapMs : 250;
+	const wait = typeof options.wait === "function" ? options.wait : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const jobs = [];
+	const waiters = [];
+	let active = null;
+	let nextId = 1;
+	let pumping = false;
+	const matches = (job, text, kind) => {
+		if (!text || job.text !== text) return false;
+		return kind === void 0 || job.kind === kind;
+	};
+	const hasMatching = (text, kind) => {
+		if (!text) return false;
+		return active !== null && matches(active, text, kind) || jobs.some((job) => matches(job, text, kind));
+	};
+	const settleWaiters = () => {
+		for (let index = waiters.length - 1; index >= 0; index--) {
+			const waiter = waiters[index];
+			if (hasMatching(waiter.text, waiter.kind)) continue;
+			waiters.splice(index, 1);
+			waiter.resolve();
+		}
+	};
+	const pump = async () => {
+		if (pumping) return;
+		pumping = true;
+		try {
+			while (jobs.length > 0) {
+				const job = jobs.shift();
+				active = job;
+				try {
+					await job.run();
+					job.ok = true;
+				} catch (error) {
+					job.ok = false;
+					job.error = error;
+				}
+				active = null;
+				settleWaiters();
+				job.resolve({
+					ok: job.ok === true,
+					...job.error === void 0 ? {} : { error: job.error }
+				});
+				if (jobs.length > 0) await wait(gapMs);
+			}
+		} finally {
+			pumping = false;
+		}
+		settleWaiters();
+	};
+	const enqueue = (job) => {
+		if (!job || typeof job.run !== "function") throw new TypeError("voice job requires run()");
+		const text = typeof job.text === "string" ? job.text : "";
+		const kind = typeof job.kind === "string" ? job.kind : "reply";
+		let settle;
+		const done = new Promise((resolve) => { settle = resolve; });
+		jobs.push({
+			id: nextId++,
+			text,
+			kind,
+			run: job.run,
+			resolve: settle
+		});
+		void pump();
+		return done;
+	};
+	const isBusyForText = (text, kind) => hasMatching(typeof text === "string" ? text : "", kind);
+	const whenIdle = (text, kind) => {
+		const value = typeof text === "string" ? text : "";
+		if (!hasMatching(value, kind)) return Promise.resolve();
+		return new Promise((resolve) => { waiters.push({ text: value, kind, resolve }); });
+	};
+	return { enqueue, isBusyForText, whenIdle };
+}
+//#endregion
+const voiceQueue = createVoiceQueue({ gapMs: 250 });
 function showVoiceFallback(url) {
 	try {
 		const old = document.querySelector(".dsh-pet-voice-fallback");
@@ -1459,39 +1547,74 @@ function showVoiceFallback(url) {
 		setTimeout(() => button.remove(), 15000);
 	} catch {}
 }
-async function playReplyVoice(text) {
-	if (!isVoiceEnabled() || !String(text || "").trim()) return;
+async function synthesizeVoice(text) {
+	const res = await fetch("/dsh-tts-api/speak", {
+		method: "POST",
+		headers: { "content-type": "application/json", accept: "application/json" },
+		body: JSON.stringify({
+			text,
+			provider: "gptsovits",
+			voice: "gsv",
+			custom: GSV_VOICE
+		}),
+		signal: AbortSignal.timeout(120000)
+	});
+	console.log("[dsh-pet-tts] speak status=" + res.status);
+	if (!res.ok) throw new Error("语音合成失败（HTTP " + res.status + "）");
+	const data = await res.json().catch(() => null);
+	const url = data && typeof data.url === "string" ? data.url : "";
+	if (!url) {
+		console.warn("[dsh-pet-tts] speak returned no url", data);
+		throw new Error("语音合成响应缺少 url");
+	}
+	return url;
+}
+async function playVoiceUrl(url, withFallback) {
+	const audio = new Audio(url);
 	try {
-		const res = await fetch("/dsh-tts-api/speak", {
-			method: "POST",
-			headers: { "content-type": "application/json", accept: "application/json" },
-			body: JSON.stringify({
-				text,
-				provider: "gptsovits",
-				voice: "gsv",
-				custom: GSV_VOICE
-			}),
-			signal: AbortSignal.timeout(120000)
-		});
-		console.log("[dsh-pet-tts] speak status=" + res.status);
-		if (!res.ok) return;
-		const data = await res.json().catch(() => null);
-		const url = data && typeof data.url === "string" ? data.url : "";
-		if (!url) {
-			console.warn("[dsh-pet-tts] speak returned no url", data);
-			return;
-		}
-		const audio = new Audio(url);
-		try {
-			await audio.play();
-			console.log("[dsh-pet-tts] playing " + url);
-		} catch (error) {
+		await audio.play();
+		console.log("[dsh-pet-tts] playing " + url);
+	} catch (error) {
+		if (withFallback) {
 			console.warn("[dsh-pet-tts] autoplay blocked; showing click fallback", error);
 			showVoiceFallback(url);
 		}
-	} catch (error) {
-		console.warn("[dsh-pet-tts] speak failed", error);
+		throw error;
 	}
+	await new Promise((resolve) => {
+		const finish = () => {
+			audio.onended = null;
+			audio.onerror = null;
+			audio.onpause = null;
+			resolve();
+		};
+		audio.onended = finish;
+		audio.onerror = finish;
+		audio.onpause = finish;
+	});
+}
+function playReplyVoice(text) {
+	if (!isVoiceEnabled() || !String(text || "").trim()) return Promise.resolve({ ok: false });
+	return voiceQueue.enqueue({
+		text: String(text),
+		kind: "reply",
+		run: async () => {
+			const url = await synthesizeVoice(text);
+			await playVoiceUrl(url, true);
+		}
+	});
+}
+function playNotificationVoice(text) {
+	const value = String(text || "").trim();
+	if (!value || !isVoiceEnabled() || !isNotifyVoiceEnabled()) return Promise.resolve({ ok: false });
+	return voiceQueue.enqueue({
+		text: value,
+		kind: "notify",
+		run: async () => {
+			const url = await synthesizeVoice(value);
+			await playVoiceUrl(url, false);
+		}
+	});
 }
 const CHAT_CSS = [
 	".dsh-pet-chat{position:fixed;z-index:2147483001;width:160px;max-width:80vw;",
@@ -2201,6 +2324,10 @@ function toast(title, body, icon, sessionId) {
 		const n = new Notification(title, opts);
 		wireNotificationClick(n, sessionId);
 	} catch {}
+	if (isNotifyVoiceEnabled()) {
+		const spoken = String(title || "") + (body ? "。" + truncate(body) : "");
+		void playNotificationVoice(spoken);
+	}
 }
 /** 帧 → toast 并发出（映射来自 shared；未知帧静默跳过）。
 * 帧里的 sessionId 一并透传：点击时据此跳到那条会话。 */
@@ -2445,6 +2572,8 @@ const zh = {
 	notifyToggleHint: "对话完成 / 生成失败 / 权限申请 / 用户选择，在窗口失焦时弹出系统级通知（桌面右下角）。",
 	voiceToggle: "语音朗读",
 	voiceToggleHint: "开启后，桌宠回答会异步生成 GPT-SoVITS 语音并自动播放；文字仍然先显示。关闭后完全不请求语音。",
+	voiceNotifyToggle: "通知播报",
+	voiceNotifyToggleHint: "系统通知真正弹出时，用 GPT-SoVITS 朗读通知标题和内容（默认关闭）。需要同时开启「语音朗读」，并且只在窗口失焦、通知权限已授予时触发。",
 	whisperImageToggle: "碎碎念配图",
 	whisperImageToggleHint: "碎碎念时从表情包池随机抽一张，连同那句话一起显示（图片映射在配置文件顶层 memes）。token：碎碎念本来就每次生成都要调一次模型，配图只是把抽中那张的名称+描述（约 100 字符 / ≈60 token）加进同一次请求，增量可忽略。",
 	chatImageToggle: "对话配图",
@@ -2599,6 +2728,8 @@ const en = {
 	notifyToggleHint: "OS-level toasts (bottom-right of the desktop) for conversation completion, failures, permission requests, and questions — only while this window is unfocused.",
 	voiceToggle: "Voice playback",
 	voiceToggleHint: "After the reply text appears, generate GPT-SoVITS speech asynchronously and play it automatically. Off means no speech request at all.",
+	voiceNotifyToggle: "Speak notifications",
+	voiceNotifyToggleHint: "Read notification titles and bodies aloud with GPT-SoVITS when a system notification is shown (off by default). Requires Voice playback and only fires while the window is inactive with notification permission granted.",
 	whisperImageToggle: "Whisper images",
 	whisperImageToggleHint: "Attach one random meme from the pool to each whisper line (image mapping lives in the top-level `memes` config field). Tokens: a whisper already calls the model every cycle, so the image only appends the name + description of that one meme (~100 chars / ~60 tokens) to the same request — negligible.",
 	chatImageToggle: "Chat images",
@@ -3055,6 +3186,7 @@ function makePetConfigSection(rt) {
 		}, []);
 		const [notifyEnabled$1, setNotifyEnabled] = useState(true);
 		const [voiceEnabled, setVoiceEnabled] = useState(() => isVoiceEnabled());
+		const [notifyVoiceEnabled, setNotifyVoiceEnabled] = useState(() => isNotifyVoiceEnabled());
 		const [whisperImage, setWhisperImage] = useState(false);
 		const [chatImage, setChatImage] = useState(false);
 		const [confineScreen, setConfineScreen] = useState(false);
@@ -3579,6 +3711,10 @@ function makePetConfigSection(rt) {
 								setVoiceEnabled(v);
 								try { localStorage.setItem(VOICE_ENABLED_KEY, v ? "1" : "0"); } catch {}
 							}),
+							toggleCell("voiceNotifyToggle", notifyVoiceEnabled, busy, (v) => {
+								setNotifyVoiceEnabled(v);
+								try { localStorage.setItem(NOTIFY_VOICE_ENABLED_KEY, v ? "1" : "0"); } catch {}
+							}),
 							toggleCell("whisperImageToggle", whisperImage, busy, setWhisperImage),
 							toggleCell("chatImageToggle", chatImage, busy, setChatImage),
 							toggleCell("confineToggle", confineScreen, busy, setConfineScreen, true)
@@ -3948,6 +4084,8 @@ function makePetUI(rt) {
 		const bubbleTimerRef = useRef(null);
 		const [whisperBubbleOn, setWhisperBubbleOn] = useState(false);
 		const whisperBubbleTimerRef = useRef(null);
+		/** 气泡等语音结束的世代号：新气泡 / 清空 / 卸载都会让旧的等待回调作废。 */
+		const whisperVoiceTokenRef = useRef(0);
 		const [whisperText, setWhisperText] = useState(null);
 		const [whisperImage, setWhisperImage] = useState(void 0);
 		/** 配图的 url 形态（第三方自带地址；与 whisperImage 二选一，见 triggerWhisper） */
@@ -4202,6 +4340,7 @@ function makePetUI(rt) {
 		}, []);
 		useEffect(() => () => {
 			if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
+			whisperVoiceTokenRef.current += 1;
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
 		}, []);
 		useEffect(() => () => {
@@ -4318,7 +4457,7 @@ function makePetUI(rt) {
 				clearWhisperBubble();
 				return;
 			}
-			triggerWhisper(say.text, say.image, say.url, say.duration, say.anim);
+			triggerWhisper(say.text, say.image, say.url, say.duration, say.anim, say.voice);
 		}, [sayTick]);
 		const prevAnimSeqRef = useRef(0);
 		useEffect(() => {
@@ -4360,13 +4499,14 @@ function makePetUI(rt) {
 		*  **只动气泡**：正在播的动画、余额气泡、工作状态气泡都不碰——气泡与动作是两把锁、
 		*  分别释放（issue #122 第 5 条）。顺带清掉文本/配图，免得残留内容在下次渲染时闪一下。 */
 		const clearWhisperBubble = () => {
+			whisperVoiceTokenRef.current += 1;
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
 			whisperBubbleTimerRef.current = null;
 			setWhisperBubbleOn(false);
 			setWhisperText(null);
 			setWhisperImage(void 0);
 		};
-		const triggerWhisper = (text, image, url, duration, anim$1) => {
+		const triggerWhisper = (text, image, url, duration, anim$1, voiceRequested) => {
 			let name = null;
 			if (anim$1 !== false) {
 				const pool = petAnims.events?.whisper;
@@ -4388,7 +4528,19 @@ function makePetUI(rt) {
 			setWhisperUrl(url);
 			setWhisperBubbleOn(true);
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
-			whisperBubbleTimerRef.current = window.setTimeout(() => setWhisperBubbleOn(false), duration ?? BUBBLE_DURATION_MS);
+			const voiceToken = ++whisperVoiceTokenRef.current;
+			whisperBubbleTimerRef.current = window.setTimeout(() => {
+				whisperBubbleTimerRef.current = null;
+				if (whisperVoiceTokenRef.current !== voiceToken) return;
+				if (voiceRequested === true && voiceQueue.isBusyForText(text, "reply")) {
+					void voiceQueue.whenIdle(text, "reply").then(() => {
+						if (whisperVoiceTokenRef.current !== voiceToken) return;
+						setWhisperBubbleOn(false);
+					});
+					return;
+				}
+				setWhisperBubbleOn(false);
+			}, duration ?? BUBBLE_DURATION_MS);
 		};
 		useEffect(() => {
 			const onResize = () => setCustomPos((prev) => prev ? { ...prev } : prev);

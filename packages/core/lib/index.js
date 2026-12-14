@@ -19,6 +19,7 @@ import { prepareStructuredContext } from "./memory-context.js";
 import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from "./memory-tools.js";
 import { createChatMemoryStore, parseTimestampList } from "./memory-chat-store.js";
 import { createMemoryProviderRegistry, createSpeechProviderRegistry, createVoiceProviderRegistry } from "./pet-providers.js";
+import { createWhisperStagger } from "./whisper-stagger.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
 
@@ -8857,6 +8858,11 @@ if (rest === "diary") {
 	ctx.effect(() => {
 		let disposed$1 = false;
 		let timer = null;
+		/** 多只宠物同拍到点时依次开口；前一只发布完成后再隔 10 秒发下一只。 */
+		const stagger = createWhisperStagger({
+			publish: (petId) => publishWhisper(petId),
+			staggerMs: 10000
+		});
 		function arm(sec) {
 			if (disposed$1) return;
 			timer = setTimeout(() => void tick(), Math.max(1e3, sec * 1e3));
@@ -8903,7 +8909,7 @@ if (rest === "diary") {
 					if (now - (lastWhisperAt.get(petId) ?? 0) < sec * 1e3) continue;
 					if (lock.locked(petId)) continue;
 					lastWhisperAt.set(petId, now);
-					publishWhisper(petId).catch(() => {});
+					stagger.enqueue(petId);
 				}
 				if (Number.isFinite(min)) next = min;
 			} catch {
@@ -8915,6 +8921,7 @@ if (rest === "diary") {
 		return () => {
 			disposed$1 = true;
 			if (timer !== null) clearTimeout(timer);
+			stagger.dispose();
 		};
 	}, "dsh-pet: whisper poll");
 // [xu-pink-diary patch] append a 23:59 daily summary.
