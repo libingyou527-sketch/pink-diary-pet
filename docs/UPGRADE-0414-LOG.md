@@ -71,7 +71,7 @@ git：
 | 迭代 | 状态 | commit | tag | 备注 |
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
-| 迭代二 · 接口骨架 | 实现与单测完成，待重启冒烟 | 待提交 | 待打 tag | 见下方“迭代二” |
+| 迭代二 · 接口骨架 | 完成 | `e9f23c4` | `iter2-providers-20261214` | 单测 20/20 + 重启冒烟通过；见下方“迭代二” |
 | 迭代三 · 语音增强 + 侧栏面板 | 未开始 | — | — | |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
@@ -129,7 +129,7 @@ git：
 
 ---
 
-## 迭代二 · 接口骨架（进行中）
+## 迭代二 · 接口骨架（完成）
 
 ### 改动文件
 
@@ -155,4 +155,10 @@ git：
 
 - `node --test "tests/*.test.mjs"`：20 项全部通过（既有 16 + 新增 4）。
 - JS 语法检查通过。
-- 待重启后验证：boot log、provider 目录接口、原有本地 / QQ 对话仍正常。
+- 重启后 `~/.dsh/xilian-boot.log`（最新 `pid 10268`）：`apply ok (sync)`，无新增报错。
+- `GET /dsh-pet-7340/memory/providers` → `{"ok":true,"providers":[{"id":"native","name":"内置记忆"}]}`
+- `GET /dsh-pet-7340/voice/voices` → GPT-SoVITS，音色 `gptsovits/gsv`。
+- `GET /dsh-pet-7340/voice/hear-providers` → 空列表（无默认云 STT）。
+- `POST /dsh-pet-7340/voice/voices` 返回 405。
+- 用户确认：桌宠出现、本地对话、QQ 主人私聊均正常。
+- 回滚点：commit `e9f23c4`，tag `iter2-providers-20261214`。
