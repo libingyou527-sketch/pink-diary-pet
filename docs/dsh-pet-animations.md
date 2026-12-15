@@ -42,7 +42,7 @@
 
 首帧都是"无表情 + 待机姿态"，从第 2 帧起渐变切入，可直接从 idle 硬切。
 
-## 2. 配置池（`~/.dsh/dsh-pet/main-config.jsonc`）
+## 2. 配置池（`~/.dsh/xilian/pet/main-config.jsonc`）
 
 ```jsonc
 "animations": {

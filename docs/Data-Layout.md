@@ -73,7 +73,6 @@ chat 写记忆           memory.json 288503 -> 289302 字节，落在 xilian/pet
 ```text
 packages/core/lib/index.js       数据目录解析（dsh-pet -> xilian/pet）
 packages/core/lib/index.js       tts-gsv / xilian-tts 路径
-src/plugins/pink-diary           读 ~/.dsh/dsh-pet/pink-diary-pet.json
 scripts/install.mjs              运行时配置合并的默认位置
 ```
 

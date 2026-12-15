@@ -32,7 +32,7 @@ context-blocks.json
 pet-inbound.log
 *.log
 
-# Runtime data（只忽略仓库根下的数据目录，别误伤 src/plugins/pink-diary 这类源码）
+# Runtime data（只忽略仓库根下的数据目录，别误伤 src 下的源码）
 /diary/
 /pink-diary/
 /pictures/

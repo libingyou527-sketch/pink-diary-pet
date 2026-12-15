@@ -1,7 +1,7 @@
 {
   "name": "dsh-xilian-core",
   "version": "0.1.0",
-  "description": "絮的独立桌宠内核：基于 dsh-pet 0.3.8 定制、按 0.4.14 特性增量升级的 DSH 桌宠，含本地语音、结构化记忆与日记。",
+  "description": "絮的独立桌宠内核：基于 dsh-pet 0.3.8 定制、按 0.4.14 特性增量升级的 DSH 桌宠，含本地语音、结构化记忆、粉色日记面板与工具；桌宠动画、字体与 memes 表情包需用户自备。",
   "icon": "assets/logo.png",
   "keywords": [
     "dsh",
@@ -44,34 +44,18 @@
   "files": [
     "lib",
     "src",
-    "assets/webm",
     "runtime/electron-helper",
-    "assets/fonts",
     "assets/pic",
-    "assets/memes",
+    "assets/emojis_compressed",
+    "assets/emojis_meta.json",
     "assets/config.jsonc",
     "assets/logo.png",
     "scripts/ensure-electron.mjs",
     "cordis.patch.yml"
   ],
   "scripts": {
-    "bundle": "tsdown",
-    "build:desktop-core": "node scripts/build-desktop-core.mjs",
-    "watch": "tsdown --watch",
     "ensure:electron": "node scripts/ensure-electron.mjs",
-    "start:desktop": "node scripts/start-desktop.mjs",
-    "standalone": "node lib/standalone.js",
-    "dev:mock": "node scripts/dev/mock-server.mjs",
-    "build": "node scripts/prepare.js",
-    "prepack": "npm run build && npm run typecheck && npm run lint && npm run format:check && node scripts/prepack-check.js && npm run check:openapi",
-    "check:openapi": "node scripts/check-openapi.mjs",
-    "test": "node --experimental-strip-types --import ./scripts/test-register.mjs --test src/**/*.test.ts",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
-    "types": "node scripts/gen-types.mjs",
-    "lint": "eslint .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
-    "test:ui": "node --test scripts/tests/*.test.mjs"
+    "standalone": "node lib/standalone.js"
   },
   "license": "MIT",
   "engines": {
@@ -79,8 +63,13 @@
     "dsh": "^0.3.0-rc.2"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "0.135.0",
+    "@electron-internal/extract-zip": "^1.0.11",
+    "@electron/get": "^5.1.0",
+    "openai": "7.39.0",
+    "sharp": "^0.35.5",
     "ws": "^8.22.0",
-    "@electron/get": "^5.1.0"
+    "zod": "4.6.7"
   },
   "dsh": {
     "bundle": {
@@ -105,15 +94,15 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/dsh-agent-default-model": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-connection": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-primitives": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-commands": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-credentials": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-home-paths": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-host-webserver": "^0.2.0-rc.1",
-    "@deepseek-ai/dsh-llm": "^0.2.0-rc.1",
+    "@deepseek-ai/dsh-agent-default-model": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-connection": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-primitives": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-commands": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   }

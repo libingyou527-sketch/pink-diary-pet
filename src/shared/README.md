@@ -4,8 +4,8 @@
 
 当前实际的路径读取在：
 
-- `src/dsh-pet-host/config.js`（host）
-- `src/plugins/pink-diary/index.js`（插件）
+- `packages/core/lib/config.js`（host 运行时配置）
+- `packages/core/lib/index.js`（host 数据目录与路由）
 
 两者都遵循：
 

@@ -3,7 +3,7 @@
 > 一个运行在 DSH Desktop 里的粉色系 AI 桌宠：Live2D/WebM 渲染、QQ 官方 Bot 接入、多模态图片与引用消息、身份层与 ACL 分级记忆、自动日记与记忆查看器。
 
 本项目是把一套本地私有的桌宠实验整理成的可复现开源版本：自训 GPT-SoVITS 语音、
-结构化记忆检索、以及一本她能自己翻的粉色日记，桌面与 QQ 共用同一份记忆。代码采用 MIT 协议；Live2D 模型不随仓库分发，详见 [assets/README.md](assets/README.md)。
+结构化记忆检索、以及一本她能自己翻的粉色日记，桌面与 QQ 共用同一份记忆。代码采用 MIT 协议；仓库不包含 Live2D 模型、WebM 动画、字体和表情包原图等非代码素材（界面图标与压缩表情库除外），详见 [assets/README.md](assets/README.md)。
 
 ---
 
@@ -97,7 +97,6 @@ pink-diary-pet/
 │  │  └─ diary-tools.js         # 日记查询工具（解析/检索/格式化）
 │  └─ runtime/electron-helper/  # 桌面窗口（Electron）
 ├─ src/
-│  ├─ plugins/pink-diary/       # 日记面板（前端 + 空壳宿主）
 │  └─ qqbot/                    # qqbot 补丁镜像（仅归档，部署在 profile 的 node_modules）
 ├─ tools/
 │  ├─ gpt-sovits/               # 启动/停止/修剪脚本
@@ -109,7 +108,8 @@ pink-diary-pet/
 └─ assets/                      # 图标与压缩表情包（模型不入库）
 ```
 
-`packages/core/` 是唯一真源，通过 junction 挂进 DSH profile；`src/qqbot/` 只是补丁归档，
+`packages/core/` 是唯一真源，通过 junction 挂进 DSH profile；粉色日记面板的客户端已并入
+`packages/core/lib/client.js`，不再需要单独安装 `xu-pink-diary`；`src/qqbot/` 只是补丁归档，
 真正生效的是 profile 里 `@tencent-connect/dsh-qqbot` 的 `dist/`（由 pnpm patch 重放，见
 [docs/Qqbot-Patches.md](docs/Qqbot-Patches.md)）。
 
@@ -119,8 +119,8 @@ pink-diary-pet/
 
 ### 1. 环境准备
 
-- **Node.js >= 24**
-  - DSH 0.2.2 自带 Node 24 运行时；
+- **Node.js >= 22.12**
+  - DSH 0.3.0-rc.2 自带 Node 运行时；
   - qqbot 0.5.2 要求 >= 20.3，GPT-SoVITS 走独立的 conda 环境。
 - **（可选）GPT-SoVITS v2ProPlus**
   - 需要语音时安装，仓库不分发模型权重；设置见 `~/.dsh/xilian/tts/settings.json`。
@@ -209,7 +209,7 @@ npm run install:host -- --profile desktop
 - 读取 `config/config.yml` 与 `.env`；
 - 生成 `~/.dsh/xilian/pet/pink-diary-pet.json`；
 - 创建日记/图片目录；
-- 复制最终 host / qqbot / 两个插件到 profile；
+- 复制 core 内核与 qqbot 补丁到 profile（粉色日记面板已内置在 core）；
 - 如果 `~/.dsh/xilian/pet/identity.json` 不存在，生成空 owner 的示例身份文件。
 
 也可以先 dry-run：
@@ -416,17 +416,17 @@ scope  本地 owner / 主人私聊 owner-private / 群聊 group:<id>，互相隔
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| Node.js | >= 24 | DSH 0.2.2 runtime |
-| DSH | 0.2.2-rc.5 | 桌面宿主 |
+| Node.js | >= 22.12 | DSH 0.3.0-rc.2 runtime |
+| DSH | 0.3.0-rc.2 | 桌面宿主 |
 | dsh-xilian-core | 0.1.0 | 本项目内核（fork 自 dsh-pet 0.3.8，MIT） |
 | GPT-SoVITS | v2ProPlus | 本地语音，AGPL（独立安装，不随仓库分发） |
 | @tencent-connect/dsh-qqbot | 0.5.2（钉死） | QQ Bot，本地补丁 + pnpm patch 重放 |
 | @tencent-connect/qqbot-nodejs | 1.0.5 | QQ SDK，MIT |
-| sharp | 0.35.5 | 图片压缩（由 profile 安装） |
+| sharp | 0.35.5 | 图片压缩（core 依赖） |
 | js-yaml | ^4.1.0 | 安装脚本读取配置 |
 | Electron | DSH Desktop 提供 | 不重复安装 |
 
-`npm install` 只安装根目录的 `js-yaml`。完整运行时依赖由 DSH profile 的 `node_modules` 提供。
+`npm install` 只安装根目录的 `js-yaml`。core 的依赖（`ws`、`@electron/get`、`sharp`、`@electron-internal/extract-zip` 等）在安装 `dsh-xilian-core` 时由 DSH profile 解析；QQ 插件与 GPT-SoVITS 另配。
 
 ---
 
@@ -453,7 +453,7 @@ node tools/dsh/verify-qqbot-patches.mjs   # qqbot 补丁是否还在
 - **代码**：MIT，见 [LICENSE](LICENSE)。
 - **上游修改**：基于 `dsh-pet 0.3.8`（Copyright © 2026 PC2005-cloud）和 `@tencent-connect/dsh-qqbot 0.5.2`（Copyright © 2026 Tencent Connect），二者均为 MIT；见 [NOTICE](NOTICE)。
 - **Live2D 模型**：原私有配置使用 Steam 创意工坊 **RelySeven** 的作品，不可商用，不随本仓库分发。
-- **本仓库只开源代码逻辑**，不包含模型、真实记忆、日记、图片或用户数据。
+- **本仓库只开源代码逻辑**，不包含 Live2D 模型、WebM 动画、字体、真实记忆、日记、用户图片或用户数据（界面图标与压缩表情库除外）。
 
 ---
 

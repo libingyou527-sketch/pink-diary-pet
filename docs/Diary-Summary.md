@@ -50,7 +50,7 @@ packages/core/lib/index.js
   rest === "diary/summary"   路由，GET 状态 / POST 触发（约 7291 行）
   23:59 调度                 增 skipped-duplicate 分支
 
-src/plugins/pink-diary/client.js
+packages/core/lib/client.js（已并入的粉色日记面板）
   头部按钮 + summary 状态 + 失败文案（中文/英文）
 
 自动写入的日记（writeDailyDiary"絮的日记"）不受影响，仍是另一个按钮。
