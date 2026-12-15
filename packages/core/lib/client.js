@@ -1735,7 +1735,10 @@ const CHAT_CSS = [
 	".dsh-pet-chat-hear-btn{border:1px solid rgba(52,81,178,.28);border-radius:999px;padding:3px 10px;background:#eef2ff;color:#3451b2;font:inherit;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}",
 	".dsh-pet-chat-hear-btn.is-recording{background:#fee2e2;border-color:rgba(220,38,38,.35);color:#b91c1c}",
 	".dsh-pet-chat-hear-status{font-size:11px;color:#6b7280;line-height:1.35;min-width:0;overflow-wrap:anywhere}",
-	".dsh-pet-chat.is-drop{outline:2px dashed rgba(59,130,246,.6);outline-offset:-3px}"
+	".dsh-pet-chat.is-drop{outline:2px dashed rgba(59,130,246,.6);outline-offset:-3px}",
+	".dsh-pet-chat-tools{display:flex;align-items:center;gap:8px;padding:0 9px 8px}",
+	".dsh-pet-chat-tool-btn{border:1px solid rgba(0,0,0,.12);border-radius:999px;padding:3px 10px;background:#f7f7f7;color:#2b2b2b;font:inherit;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}",
+	".dsh-pet-chat-tool-btn:disabled{opacity:.55;cursor:default}"
 ].join("");
 /** 输入框宽度自适应参数：初始小宽 → 随文本增宽 → 封顶后折行增高 */
 const CHAT_MIN_W = 160;
@@ -1807,24 +1810,36 @@ function mountChatDialog(opts) {
 	hearStatus.className = "dsh-pet-chat-hear-status";
 	hearBar.appendChild(hearButton);
 	hearBar.appendChild(hearStatus);
+	const tools = document.createElement("div");
+	tools.className = "dsh-pet-chat-tools";
+	const pickButton = document.createElement("button");
+	pickButton.type = "button";
+	pickButton.className = "dsh-pet-chat-tool-btn";
+	pickButton.textContent = "上传图片";
+	pickButton.title = "选择图片文件";
+	pickButton.setAttribute("aria-label", "上传图片");
+	const shotButton = document.createElement("button");
+	shotButton.type = "button";
+	shotButton.className = "dsh-pet-chat-tool-btn";
+	shotButton.textContent = "截屏";
+	shotButton.title = "截取当前屏幕";
+	shotButton.setAttribute("aria-label", "截屏");
+	const fileInput = document.createElement("input");
+	fileInput.type = "file";
+	fileInput.accept = CHAT_IMAGE_ACCEPT;
+	fileInput.multiple = true;
+	fileInput.style.display = "none";
+	tools.appendChild(pickButton);
+	tools.appendChild(shotButton);
+	tools.appendChild(fileInput);
 	root.appendChild(videoStatus);
 	root.appendChild(preview);
 	root.appendChild(input);
+	root.appendChild(tools);
 	root.appendChild(hearBar);
 	root.appendChild(err);
 	document.body.appendChild(root);
 
-	const readImageFile = (file) => new Promise((resolve, reject) => {
-		if (!file || !String(file.type || "").startsWith("image/")) return reject(new Error("不是图片文件"));
-		if (file.size > 12 * 1024 * 1024) return reject(new Error("图片超过 12MB"));
-		const reader = new FileReader();
-		reader.onload = () => {
-			const dataUrl = String(reader.result || "");
-			resolve({ name: file.name || "image", mime: file.type || "image/png", data: dataUrl.replace(/^data:[^;]+;base64,/, ""), dataUrl });
-		};
-		reader.onerror = () => reject(new Error("读取图片失败"));
-		reader.readAsDataURL(file);
-	});
 	const readVideoFile = (file) => new Promise((resolve, reject) => {
 		let path = String(file?.path ?? "");
 		// Modern Electron removed File.path; DSH exposes the safe preload bridge.
@@ -1880,24 +1895,28 @@ function mountChatDialog(opts) {
 	};
 	const addFiles = (list) => {
 		const all = Array.from(list || []).filter(Boolean);
-		const imageFiles = all.filter((file) => String(file.type || "").startsWith("image/")).slice(0, Math.max(0, 4 - pendingImages.length));
+		const allImageFiles = chatImageFilesFromFileList(all);
+		const imageFiles = allImageFiles.slice(0, Math.max(0, CHAT_IMAGE_MAX_COUNT - pendingImages.length));
+		if (allImageFiles.length > imageFiles.length) {
+			err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+			err.style.display = "block";
+		}
 		const videoFiles = all.filter((file) => String(file.type || "").startsWith("video/") || /\.(mp4|mov|mkv|webm)$/i.test(String(file.name || ""))).slice(0, Math.max(0, 1 - pendingVideos.length));
 		if (imageFiles.length === 0 && videoFiles.length === 0) return;
 		const jobs = [];
-		if (imageFiles.length > 0) jobs.push(Promise.all(imageFiles.map(readImageFile)).then((items) => pendingImages.push(...items)));
+		if (imageFiles.length > 0) jobs.push(Promise.all(imageFiles.map(readChatImageFile)).then((items) => pendingImages.push(...items)));
 		if (videoFiles.length > 0) jobs.push(Promise.all(videoFiles.map(readVideoFile)).then((items) => pendingVideos.push(...items)));
 		Promise.all(jobs).then(renderImages).catch((error) => {
 			err.textContent = "附件读取失败：" + (error?.message ?? error);
 			err.style.display = "block";
 		});
 	};
-	input.addEventListener("paste", (event) => {
-		const files = event.clipboardData?.files;
-		if (files && files.length) {
-			event.preventDefault();
-			event.stopPropagation();
-			void addFiles(files);
-		}
+	root.addEventListener("paste", (event) => {
+		const imageFiles = chatImageFilesFromClipboard(event.clipboardData);
+		if (imageFiles.length === 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		void addFiles(imageFiles);
 	});
 	root.addEventListener("dragover", (event) => {
 		if (event.dataTransfer?.types?.includes("Files")) {
@@ -1915,6 +1934,46 @@ function mountChatDialog(opts) {
 			root.classList.remove("is-drop");
 			void addFiles(files);
 		}
+	});
+	pickButton.addEventListener("click", () => fileInput.click());
+	fileInput.addEventListener("change", () => {
+		const files = Array.from(fileInput.files || []);
+		fileInput.value = "";
+		if (files.length > 0) void addFiles(files);
+	});
+	let capturingShot = false;
+	shotButton.addEventListener("click", () => {
+		if (closed || sending || capturingShot) return;
+		if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+			err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+			err.style.display = "block";
+			return;
+		}
+		capturingShot = true;
+		shotButton.disabled = true;
+		shotButton.textContent = "截屏中…";
+		err.style.display = "none";
+		captureChatScreenshot().then((shot) => {
+			if (closed) return;
+			if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+				err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+				err.style.display = "block";
+				return;
+			}
+			pendingImages.push(shot);
+			renderImages();
+		}).catch((error) => {
+			if (!closed) {
+				err.textContent = "截屏失败：" + (error?.message ?? error);
+				err.style.display = "block";
+			}
+		}).finally(() => {
+			capturingShot = false;
+			if (!closed) {
+				shotButton.disabled = false;
+				shotButton.textContent = "截屏";
+			}
+		});
 	});
 	if (Array.isArray(initialImages)) void addFiles(initialImages);
 	resizeInput();
@@ -2925,6 +2984,16 @@ const zh = {
 	sidebarChatPlaceholder: "和桌宠说点什么…",
 	sidebarChatSend: "发送",
 	sidebarChatSending: "发送中…",
+	sidebarChatUploadImage: "上传图片",
+	sidebarChatScreenshot: "截屏",
+	sidebarChatCapturing: "截屏中…",
+	sidebarChatRemoveImage: "移除图片",
+	sidebarChatImageAlt: "图片",
+	sidebarChatImageType: "只支持 PNG / JPEG / WebP / GIF 图片",
+	sidebarChatImageTooLarge: "单张图片不能超过 12MB",
+	sidebarChatImageTooMany: "一次最多发送 4 张图片",
+	sidebarChatImageReadFailed: "读取图片失败：{message}",
+	sidebarChatImageCaptureFailed: "截屏失败：{message}",
 	sidebarChatLoadFailed: "加载失败：{message}",
 	sidebarChatSendFailed: "发送失败：{message}",
 	sidebarChatDeleteFailed: "删除失败：{message}",
@@ -3109,6 +3178,16 @@ const en = {
 	sidebarChatPlaceholder: "Say something to your pet…",
 	sidebarChatSend: "Send",
 	sidebarChatSending: "Sending…",
+	sidebarChatUploadImage: "Upload image",
+	sidebarChatScreenshot: "Screenshot",
+	sidebarChatCapturing: "Capturing…",
+	sidebarChatRemoveImage: "Remove image",
+	sidebarChatImageAlt: "Image",
+	sidebarChatImageType: "Only PNG, JPEG, WebP or GIF images are supported",
+	sidebarChatImageTooLarge: "Each image must be 12 MB or smaller",
+	sidebarChatImageTooMany: "Up to 4 images per message",
+	sidebarChatImageReadFailed: "Failed to read image: {message}",
+	sidebarChatImageCaptureFailed: "Screenshot failed: {message}",
 	sidebarChatLoadFailed: "Failed to load: {message}",
 	sidebarChatSendFailed: "Failed to send: {message}",
 	sidebarChatDeleteFailed: "Failed to delete: {message}",
@@ -6359,6 +6438,99 @@ function sidebarChatDeleteUrl(petId, tsList) {
 	const query = values.map((ts) => "ts=" + encodeURIComponent(String(ts))).join("&");
 	return sidebarChatHistoryUrl(petId) + (query === "" ? "" : "&" + query);
 }
+const CHAT_IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const CHAT_IMAGE_ACCEPT = CHAT_IMAGE_MEDIA_TYPES.join(",");
+const CHAT_IMAGE_MAX_BYTES = 12 * 1024 * 1024;
+const CHAT_IMAGE_MAX_COUNT = 4;
+const CHAT_IMAGE_MEDIA_BY_EXT = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+	gif: "image/gif"
+};
+const SIDEBAR_CHAT_IMAGE_ROUTE = "/dsh-pet-7340/chat-image";
+const CHAT_SCREENSHOT_URL = "/dsh-pet-7340/screen-shot";
+function chatImageMediaType(file) {
+	const declared = String(file?.type || "").toLowerCase();
+	if (CHAT_IMAGE_MEDIA_TYPES.includes(declared)) return declared;
+	const name = String(file?.name || "");
+	const dot = name.lastIndexOf(".");
+	return dot < 0 ? undefined : CHAT_IMAGE_MEDIA_BY_EXT[name.slice(dot + 1).toLowerCase()];
+}
+function chatImageFilesFromFileList(list) {
+	const out = [];
+	for (const file of Array.from(list || [])) {
+		if (file && chatImageMediaType(file)) out.push(file);
+	}
+	return out;
+}
+function chatImageFilesFromClipboard(data) {
+	if (!data) return [];
+	const out = [];
+	const push = (file) => {
+		if (file && chatImageMediaType(file)) out.push(file);
+	};
+	if (data.files) for (const file of Array.from(data.files)) push(file);
+	if (out.length === 0 && data.items) {
+		for (const item of Array.from(data.items)) {
+			if (!item || item.kind !== "file" || typeof item.getAsFile !== "function") continue;
+			push(item.getAsFile());
+		}
+	}
+	return out;
+}
+function readChatImageFile(file) {
+	return new Promise((resolve, reject) => {
+		const mime = chatImageMediaType(file);
+		if (!file || mime === undefined) {
+			const error = new Error("只支持 PNG / JPEG / WebP / GIF 图片");
+			error.code = "type";
+			reject(error);
+			return;
+		}
+		if (Number(file.size) > CHAT_IMAGE_MAX_BYTES) {
+			const error = new Error("图片超过 12MB");
+			error.code = "size";
+			reject(error);
+			return;
+		}
+		const reader = new FileReader();
+		reader.onload = () => {
+			const dataUrl = String(reader.result || "");
+			resolve({
+				name: file.name || "image",
+				mime,
+				data: dataUrl.replace(/^data:[^;]+;base64,/, ""),
+				dataUrl
+			});
+		};
+		reader.onerror = () => {
+			const error = new Error("读取图片失败");
+			error.code = "read";
+			reject(error);
+		};
+		reader.readAsDataURL(file);
+	});
+}
+function sidebarChatImageUrl(file) {
+	return SIDEBAR_CHAT_IMAGE_ROUTE + "?file=" + encodeURIComponent(String(file ?? ""));
+}
+function sidebarChatImagesOf(message) {
+	const source = Array.isArray(message?.images)
+		? message.images
+		: message?.image && typeof message.image === "object" ? [message.image] : [];
+	const out = [];
+	for (const image of source) {
+		if (!image || typeof image !== "object") continue;
+		if (typeof image.file !== "string" || image.file.trim() === "") continue;
+		out.push({
+			file: image.file.trim(),
+			...(typeof image.description === "string" && image.description ? { description: image.description } : {})
+		});
+	}
+	return out;
+}
 function groupSidebarChatRounds(messages) {
 	const rounds = [];
 	for (const raw of Array.isArray(messages) ? messages : []) {
@@ -6372,6 +6544,9 @@ function groupSidebarChatRounds(messages) {
 			text: raw.content,
 			ts
 		};
+		const images = sidebarChatImagesOf(raw);
+		if (images.length > 0) item.images = images;
+		if (role === "assistant" && typeof raw.meme === "string" && raw.meme !== "") item.meme = raw.meme;
 		const last = rounds[rounds.length - 1];
 		if (last !== void 0 && ts !== 0 && last.ts === ts) {
 			if (role === "user") last.user = item;
@@ -6450,7 +6625,8 @@ async function sidebarChatLoadPets() {
 		.filter((pet) => pet && typeof pet.id === "string" && pet.id.trim() !== "")
 		.map((pet) => ({
 			id: pet.id,
-			name: typeof pet.name === "string" && pet.name.trim() !== "" ? pet.name.trim() : pet.id
+			name: typeof pet.name === "string" && pet.name.trim() !== "" ? pet.name.trim() : pet.id,
+			assetRoot: typeof pet.assetRoot === "string" ? pet.assetRoot : ""
 		}));
 }
 async function sidebarChatLoadHistory(petId) {
@@ -6480,11 +6656,27 @@ async function sidebarChatDeleteRounds(petId, tsList) {
 	}
 	return body;
 }
+async function captureChatScreenshot() {
+	const res = await fetch(CHAT_SCREENSHOT_URL, { method: "POST" });
+	const body = await res.json().catch(() => null);
+	if (!res.ok || !body || body.ok !== true || !body.image || typeof body.image.data !== "string") {
+		throw new Error(typeof body?.message === "string" && body.message ? body.message : "截图失败");
+	}
+	const mime = typeof body.image.mime === "string" && body.image.mime ? body.image.mime : "image/jpeg";
+	const name = typeof body.image.name === "string" && body.image.name ? body.image.name : "screen.jpg";
+	return {
+		name,
+		mime,
+		data: body.image.data,
+		dataUrl: "data:" + mime + ";base64," + body.image.data
+	};
+}
 //#endregion
 
 //#region sidebar-chat-css
 const SIDEBAR_CHAT_CSS = [
 	".dsh-xilian-chat{box-sizing:border-box;display:flex;flex-direction:column;height:100%;min-height:0;gap:8px;padding:12px;color:var(--dsw-alias-label-primary);font:inherit}",
+	".dsh-xilian-chat.is-drop{outline:2px dashed var(--dsw-alias-brand-primary);outline-offset:-3px}",
 	".dsh-xilian-chat *{box-sizing:border-box}",
 	".dsh-xilian-chat-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
 	".dsh-xilian-chat-tabs{display:flex;flex-wrap:wrap;gap:6px;flex:1 1 auto;min-width:0}",
@@ -6509,14 +6701,24 @@ const SIDEBAR_CHAT_CSS = [
 	".dsh-xilian-chat-text{max-width:100%;border-radius:8px;padding:4px 8px;white-space:pre-wrap;overflow-wrap:anywhere}",
 	".dsh-xilian-chat-msg.is-user .dsh-xilian-chat-text{align-self:flex-end;background:var(--dsw-alias-bg-layer-2)}",
 	".dsh-xilian-chat-msg.is-assistant .dsh-xilian-chat-text{background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-images{display:flex;flex-wrap:wrap;gap:6px;max-width:100%}",
+	".dsh-xilian-chat-msg.is-user .dsh-xilian-chat-images{align-self:flex-end}",
+	".dsh-xilian-chat-image{display:block;border-radius:8px;overflow:hidden;border:1px solid var(--dsw-alias-border-l1);line-height:0}",
+	".dsh-xilian-chat-image img{display:block;max-width:160px;max-height:160px;width:auto;height:auto;object-fit:cover;background:var(--dsw-alias-bg-layer-1)}",
 	".dsh-xilian-chat-empty{padding:24px 4px;color:var(--dsw-alias-label-secondary);text-align:center;line-height:1.6}",
 	".dsh-xilian-chat-actions{display:flex;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-pending{display:flex;flex-wrap:wrap;gap:6px;flex:0 0 auto}",
+	".dsh-xilian-chat-pending-item{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--dsw-alias-border-l1)}",
+	".dsh-xilian-chat-pending-img{display:block;width:100%;height:100%;object-fit:cover}",
+	".dsh-xilian-chat-pending-remove{position:absolute;top:2px;right:2px;width:18px;height:18px;border:0;border-radius:999px;background:rgba(0,0,0,.6);color:#fff;font:inherit;line-height:18px;padding:0;cursor:pointer}",
+	".dsh-xilian-chat-pending-remove:disabled{opacity:.55;cursor:default}",
 	".dsh-xilian-chat-composer{display:flex;align-items:flex-end;gap:8px;flex:0 0 auto}",
 	".dsh-xilian-chat-input{flex:1 1 auto;min-width:0;min-height:40px;max-height:140px;resize:vertical;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);padding:6px 8px;font:inherit;line-height:1.45}",
 	".dsh-xilian-chat-input::placeholder{color:var(--dsw-alias-label-secondary)}",
 	".dsh-xilian-chat-input:disabled{opacity:.55}",
 	".dsh-xilian-chat-send{flex:0 0 auto;border:1px solid var(--dsw-alias-brand-primary);border-radius:8px;background:transparent;color:var(--dsw-alias-brand-primary);padding:6px 12px;font:inherit;line-height:1.45;cursor:pointer}",
-	".dsh-xilian-chat-send:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}"
+	".dsh-xilian-chat-send:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-tools{display:flex;flex-wrap:wrap;gap:8px;flex:0 0 auto}"
 ].join("");
 function injectSidebarChatCss() {
 	if (typeof document === "undefined") return () => {};
@@ -6535,7 +6737,7 @@ function injectSidebarChatCss() {
 
 //#region sidebar-chat-ui
 function makeSidebarChatPanel(rt) {
-	const { useState, useEffect, useRef, t } = rt;
+	const { useState, useEffect, useRef, t, memeImageUrl } = rt;
 	// `rt.h` is react/jsx-runtime's `jsx(type, props, maybeKey)`: its third
 	// argument is a key, never children. Normalize the three-argument form
 	// used below so every render tree actually carries its children.
@@ -6554,12 +6756,17 @@ function makeSidebarChatPanel(rt) {
 		const [selected, setSelected] = useState([]);
 		const [pending, setPending] = useState(null);
 		const [draft, setDraft] = useState("");
+		const [pendingImages, setPendingImages] = useState([]);
+		const [capturing, setCapturing] = useState(false);
+		const [dragOver, setDragOver] = useState(false);
 		const aliveRef = useRef(true);
 		const busyRef = useRef(false);
 		const petIdRef = useRef("");
 		const loadSeqRef = useRef(0);
 		const listRef = useRef(null);
 		const reloadRef = useRef(() => {});
+		const fileInputRef = useRef(null);
+		const capturingRef = useRef(false);
 		const text = (key) => String(t(key));
 		const withN = (key, n) => String(t(key, { n }));
 		const failText = (key, error) => String(t(key, { message: error instanceof Error ? error.message : String(error ?? "") }));
@@ -6645,10 +6852,67 @@ function makeSidebarChatPanel(rt) {
 			if (el !== null) el.scrollTop = el.scrollHeight;
 		}, [messages]);
 
+		const imageErrorText = (error) => {
+			if (error?.code === "type") return text("sidebarChatImageType");
+			if (error?.code === "size") return text("sidebarChatImageTooLarge");
+			return failText("sidebarChatImageReadFailed", error);
+		};
+		const addImageFiles = async (files) => {
+			if (busyRef.current || capturingRef.current || loading || pending !== null) return;
+			const source = Array.from(files || []).filter(Boolean);
+			if (source.length === 0) return;
+			const imageFiles = chatImageFilesFromFileList(source);
+			if (imageFiles.length === 0) {
+				setError(text("sidebarChatImageType"));
+				return;
+			}
+			const available = Math.max(0, CHAT_IMAGE_MAX_COUNT - pendingImages.length);
+			if (available === 0) {
+				setError(text("sidebarChatImageTooMany"));
+				return;
+			}
+			const selected = imageFiles.slice(0, available);
+			if (imageFiles.length > selected.length) setError(text("sidebarChatImageTooMany"));
+			else setError("");
+			try {
+				const items = await Promise.all(selected.map(readChatImageFile));
+				if (!aliveRef.current) return;
+				setPendingImages((prev) => [...prev, ...items].slice(0, CHAT_IMAGE_MAX_COUNT));
+			} catch (error) {
+				if (aliveRef.current) setError(imageErrorText(error));
+			}
+		};
+		const removePendingImage = (index) => {
+			if (busyRef.current || capturingRef.current) return;
+			setPendingImages((prev) => prev.filter((_, itemIndex) => itemIndex !== index));
+		};
+		const addScreenshot = async () => {
+			if (busyRef.current || capturingRef.current || loading || pending !== null) return;
+			if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+				setError(text("sidebarChatImageTooMany"));
+				return;
+			}
+			setError("");
+			capturingRef.current = true;
+			setCapturing(true);
+			try {
+				const shot = await captureChatScreenshot();
+				if (!aliveRef.current) return;
+				setPendingImages((prev) => prev.length >= CHAT_IMAGE_MAX_COUNT ? prev : [...prev, shot]);
+			} catch (error) {
+				if (aliveRef.current) setError(failText("sidebarChatImageCaptureFailed", error));
+			} finally {
+				capturingRef.current = false;
+				if (aliveRef.current) setCapturing(false);
+			}
+		};
+
 		const selectPet = (id) => {
-			if (busyRef.current || id === petIdRef.current || loading) return;
+			if (busyRef.current || capturingRef.current || id === petIdRef.current || loading) return;
 			setError("");
 			setPending(null);
+			setPendingImages([]);
+			setDragOver(false);
 			setSelected([]);
 			setMessages([]);
 			setConfiguredRounds(null);
@@ -6696,21 +6960,25 @@ function makeSidebarChatPanel(rt) {
 		const doSend = async () => {
 			const id = petIdRef.current;
 			const message = draft.trim();
-			if (id === "" || message === "" || loading || busyRef.current || pending !== null) return;
+			const images = pendingImages.map(({ name, mime, data }) => ({ name, mime, data }));
+			if (id === "" || (message === "" && images.length === 0) || loading || busyRef.current || pending !== null || capturingRef.current) return;
 			setError("");
 			busyRef.current = true;
 			setBusy(true);
 			setSending(true);
 			let ok = false;
 			try {
-				const result = await sendChat(sidebarChatSendUrl(id), message);
+				const result = await sendChat(sidebarChatSendUrl(id), message, images);
 				if (!aliveRef.current) return;
 				if (!result.ok) {
 					setError(failText("sidebarChatSendFailed", result.message || result.reason));
 					return;
 				}
 				ok = true;
-				if (petIdRef.current === id) setDraft("");
+				if (petIdRef.current === id) {
+					setDraft("");
+					setPendingImages([]);
+				}
 				if (result.voice === true) void playReplyVoice(result.text);
 			} catch (sendError) {
 				if (aliveRef.current) setError(failText("sidebarChatSendFailed", sendError));
@@ -6735,6 +7003,54 @@ function makeSidebarChatPanel(rt) {
 		const locked = busy || pending !== null;
 		const controlsLocked = locked || loading;
 		const noPet = petId === "";
+
+		const pictureLink = (src, title, key) => h("a", {
+			key,
+			className: "dsh-xilian-chat-image",
+			href: src,
+			target: "_blank",
+			rel: "noreferrer noopener",
+			title: title || text("sidebarChatImageAlt")
+		}, h("img", {
+			src,
+			alt: text("sidebarChatImageAlt"),
+			loading: "lazy"
+		}));
+		const messageImages = (images) => Array.isArray(images) && images.length > 0 ? h("div", {
+			key: "images",
+			className: "dsh-xilian-chat-images"
+		}, images.map((image, index) => pictureLink(sidebarChatImageUrl(image.file), image.description, "image-" + index))) : null;
+		const assistantMeme = (meme) => {
+			if (typeof meme !== "string" || meme === "") return null;
+			const root = currentPet?.assetRoot || currentPet?.id || "";
+			return pictureLink(memeImageUrl(meme, "/dsh-pet-7340", root), text("sidebarChatImageAlt"), "meme");
+		};
+		const onDragOverFiles = (event) => {
+			if (!event.dataTransfer?.types || !Array.from(event.dataTransfer.types).includes("Files")) return;
+			event.preventDefault();
+			event.stopPropagation();
+			if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+			if (!controlsLocked && !capturing && !noPet) setDragOver(true);
+		};
+		const onDragLeaveFiles = (event) => {
+			if (event.relatedTarget && event.currentTarget?.contains?.(event.relatedTarget)) return;
+			setDragOver(false);
+		};
+		const onDropFiles = (event) => {
+			const files = event.dataTransfer?.files;
+			if (!files || files.length === 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			setDragOver(false);
+			if (!controlsLocked && !capturing && !noPet) void addImageFiles(Array.from(files));
+		};
+		const onPasteImages = (event) => {
+			const imageFiles = chatImageFilesFromClipboard(event.clipboardData);
+			if (imageFiles.length === 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			if (!controlsLocked && !capturing && !noPet) void addImageFiles(imageFiles);
+		};
 
 		const roundNode = (round) => {
 			const canSelect = Number.isFinite(round.ts) && round.ts > 0;
@@ -6761,14 +7077,17 @@ function makeSidebarChatPanel(rt) {
 						className: "dsh-xilian-chat-msg is-user"
 					}, [
 						h("div", { key: "role", className: "dsh-xilian-chat-role", children: text("sidebarChatYou") }),
-						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.user.text })
+						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.user.text }),
+						messageImages(round.user.images)
 					]) : null,
 					round.assistant ? h("div", {
 						key: "assistant",
 						className: "dsh-xilian-chat-msg is-assistant"
 					}, [
 						h("div", { key: "role", className: "dsh-xilian-chat-role", children: petLabel }),
-						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.assistant.text })
+						h("div", { key: "text", className: "dsh-xilian-chat-text", children: round.assistant.text }),
+						messageImages(round.assistant.images),
+						assistantMeme(round.assistant.meme)
 					]) : null
 				])
 			]);
@@ -6781,8 +7100,12 @@ function makeSidebarChatPanel(rt) {
 		else listChildren = h("div", { key: "empty", className: "dsh-xilian-chat-empty", children: text("sidebarChatNoChat") });
 
 		return h("div", {
-			className: "dsh-xilian-chat",
-			"aria-busy": String(loading || busy)
+			className: "dsh-xilian-chat" + (dragOver ? " is-drop" : ""),
+			"aria-busy": String(loading || busy),
+			onDragOver: onDragOverFiles,
+			onDragLeave: onDragLeaveFiles,
+			onDrop: onDropFiles,
+			onPaste: onPasteImages
 		}, [
 			h("div", { key: "top", className: "dsh-xilian-chat-top" }, [
 				pets.length === 0 ? null : h("div", {
@@ -6868,6 +7191,30 @@ function makeSidebarChatPanel(rt) {
 					children: text("sidebarChatClearHistory")
 				})
 			]),
+			pendingImages.length === 0 ? null : h("div", {
+				key: "pending",
+				className: "dsh-xilian-chat-pending"
+			}, pendingImages.map((image, index) => h("div", {
+				key: "pending-" + index,
+				className: "dsh-xilian-chat-pending-item"
+			}, [
+				h("img", {
+					key: "img",
+					className: "dsh-xilian-chat-pending-img",
+					src: image.dataUrl,
+					alt: image.name || text("sidebarChatImageAlt")
+				}),
+				h("button", {
+					key: "remove",
+					type: "button",
+					className: "dsh-xilian-chat-pending-remove",
+					title: text("sidebarChatRemoveImage"),
+					"aria-label": text("sidebarChatRemoveImage"),
+					disabled: controlsLocked || capturing,
+					onClick: () => removePendingImage(index),
+					children: "×"
+				})
+			]))),
 			h("div", { key: "composer", className: "dsh-xilian-chat-composer" }, [
 				h("textarea", {
 					key: "input",
@@ -6885,9 +7232,44 @@ function makeSidebarChatPanel(rt) {
 					key: "send",
 					type: "button",
 					className: "dsh-xilian-chat-send",
-					disabled: controlsLocked || noPet || sending || draft.trim() === "",
+					disabled: controlsLocked || noPet || sending || capturing || (draft.trim() === "" && pendingImages.length === 0),
 					onClick: () => void doSend(),
 					children: sending ? text("sidebarChatSending") : text("sidebarChatSend")
+				})
+			]),
+			h("div", { key: "tools", className: "dsh-xilian-chat-tools" }, [
+				h("button", {
+					key: "upload",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					title: text("sidebarChatUploadImage"),
+					disabled: controlsLocked || noPet || capturing || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onClick: () => fileInputRef.current?.click(),
+					children: text("sidebarChatUploadImage")
+				}),
+				h("button", {
+					key: "shot",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					title: text("sidebarChatScreenshot"),
+					disabled: controlsLocked || noPet || capturing || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onClick: () => void addScreenshot(),
+					children: capturing ? text("sidebarChatCapturing") : text("sidebarChatScreenshot")
+				}),
+				h("input", {
+					key: "file",
+					type: "file",
+					accept: CHAT_IMAGE_ACCEPT,
+					multiple: true,
+					style: { display: "none" },
+					ref: fileInputRef,
+					disabled: controlsLocked || noPet || capturing || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onChange: (event) => {
+						const files = Array.from(event.target.files || []);
+						event.target.value = "";
+						void addImageFiles(files);
+					},
+					"aria-label": text("sidebarChatUploadImage")
 				})
 			])
 		]);
@@ -7045,6 +7427,7 @@ function makeFactory() {
 					useState,
 					useEffect,
 					useRef,
+					memeImageUrl,
 					t
 				});
 				const SidebarChatIcon = ({ size = 24 } = {}) => h("svg", {

@@ -5462,25 +5462,32 @@ const runScreenCapture = (scriptPath, shotPath) => new Promise((resolve, reject)
 });
 
 /**
- * 只截一张主屏，读取字节后交给 attachments 服务保存为图片附件。
- * 临时 jpg 在 finally 里删除；附件本身由 DSH 管理。
+ * 截一张主屏并返回原始 JPEG 字节；临时 jpg 在 finally 里删除。
+ * 供自动识屏（转成 DSH attachment）与聊天截屏按钮（返回 base64 交前端暂存）共用。
  */
-const captureScreenImage = async () => {
+const captureScreenBytes = async () => {
     await mkdir(userRoot, { recursive: true });
     const scriptPath = join(userRoot, "screen-capture.ps1");
-    const shotPath = join(userRoot, "screen-shot-" + process.pid + "-" + Date.now() + ".jpg");
+    const shotPath = join(userRoot, "screen-shot-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) + ".jpg");
     await writeFile(scriptPath, SCREEN_CAPTURE_SCRIPT, "utf8");
     try {
         await runScreenCapture(scriptPath, shotPath);
-        const bytes = await readFile(shotPath);
-        return await ctx.attachments.saveImage({
-            data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-            mediaType: "image/jpeg",
-            name: "screen.jpg"
-        });
+        return await readFile(shotPath);
     } finally {
         await unlink(shotPath).catch(() => {});
     }
+};
+/**
+ * 只截一张主屏，读取字节后交给 attachments 服务保存为图片附件。
+ * 临时 jpg 在 captureScreenBytes 的 finally 里删除；附件本身由 DSH 管理。
+ */
+const captureScreenImage = async () => {
+    const bytes = await captureScreenBytes();
+    return await ctx.attachments.saveImage({
+        data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        mediaType: "image/jpeg",
+        name: "screen.jpg"
+    });
 };
 
 /** Local intent gate; avoids a per-message model call for screen routing. */
@@ -6402,6 +6409,50 @@ ctx.effect(() => {
 	*  管道侧不传——桌面渲染端不查 /playback；HTTP 侧由注册处按 res 的 close 触发。 */
 	const handlePetRoute = async (rawUrl, method, body, signal) => {
 		const url = new URL(rawUrl, "http://localhost");
+		if (url.pathname === ROUTE_PREFIX + "/chat-image") {
+			if (method !== "GET") return { kind: "json", status: 405, obj: { error: "method not allowed" } };
+			const file = String(url.searchParams.get("file") ?? "");
+			if (!MEDIA_ID_RE.test(file) || file.includes("..") || file.includes("/") || file.includes("\\")) {
+				return { kind: "json", status: 400, obj: { ok: false, error: "invalid picture file" } };
+			}
+			const target = join(PICTURE_DIR, file);
+			if (!existsSync(target)) return { kind: "json", status: 404, obj: { ok: false, error: "picture not found" } };
+			const lower = file.toLowerCase();
+			return {
+				kind: "file",
+				status: 200,
+				file: target,
+				contentType: lower.endsWith(".webp") ? "image/webp" : lower.endsWith(".png") ? "image/png" : "image/jpeg"
+			};
+		}
+		if (url.pathname === ROUTE_PREFIX + "/screen-shot") {
+			if (method !== "POST") return { kind: "json", status: 405, obj: { error: "method not allowed" } };
+			try {
+				const bytes = await captureScreenBytes();
+				return {
+					kind: "json",
+					status: 200,
+					obj: {
+						ok: true,
+						image: {
+							name: "screen.jpg",
+							mime: "image/jpeg",
+							data: bytes.toString("base64")
+						}
+					}
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: {
+						ok: false,
+						reason: "capture-error",
+						message: String(error?.message ?? error)
+					}
+				};
+			}
+		}
 		if (url.pathname === ROUTE_PREFIX + "/media")
 			return await handleMediaRequest(url);
 		const rest = decodeURIComponent(url.pathname.slice(ROUTE_PREFIX.length + 1));

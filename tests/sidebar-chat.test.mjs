@@ -16,7 +16,7 @@ const end = clientSource.indexOf("//#endregion", start);
 assert.notEqual(start, -1, "client.js must keep the sidebar-chat-core region");
 assert.notEqual(end, -1, "client.js must close the sidebar-chat-core region");
 const core = new Function(
-    clientSource.slice(start, end) + "\nreturn { sidebarChatHistoryUrl, sidebarChatSendUrl, sidebarChatDeleteUrl, groupSidebarChatRounds, registerSidebarChatTab, sidebarChatRefreshEvents };"
+    clientSource.slice(start, end) + "\nreturn { sidebarChatHistoryUrl, sidebarChatSendUrl, sidebarChatDeleteUrl, sidebarChatImageUrl, groupSidebarChatRounds, sidebarChatImagesOf, chatImageMediaType, chatImageFilesFromFileList, chatImageFilesFromClipboard, readChatImageFile, registerSidebarChatTab, sidebarChatRefreshEvents };"
 )();
 const uiStart = clientSource.indexOf("//#region sidebar-chat-ui");
 const uiEnd = clientSource.indexOf("//#endregion", uiStart);
@@ -127,6 +127,7 @@ test("sidebar chat routes stay owner-local and respect the configured history wi
     assert.equal(core.sidebarChatSendUrl("main"), "/dsh-pet-7340/chat?pet=main&surface=any");
     assert.equal(core.sidebarChatDeleteUrl("main", [41, 42]), "/dsh-pet-7340/chat?pet=main&ts=41&ts=42");
     assert.equal(core.sidebarChatDeleteUrl("main", []), "/dsh-pet-7340/chat?pet=main");
+    assert.equal(core.sidebarChatImageUrl("picture-a b.webp"), "/dsh-pet-7340/chat-image?file=picture-a%20b.webp");
 });
 
 test("sidebar chat refresh events notify only current subscribers", () => {
@@ -156,6 +157,64 @@ test("sidebar chat groups stored messages into delete-sized rounds", () => {
     assert.equal(rounds[2].ts, 0);
     assert.equal(rounds[2].user.text, "没有时间戳");
     assert.equal(rounds.some((round) => round.user?.text === "ignored"), false);
+});
+
+test("sidebar chat grouping keeps old image references and assistant memes without extra metadata", () => {
+    const rounds = core.groupSidebarChatRounds([
+        {
+            role: "user",
+            content: "看这个",
+            ts: 30,
+            images: [
+                { file: "picture-one.webp", description: "旧图", data: "not-for-memory", width: 100 },
+                { file: "picture-two.webp" },
+                { note: "no file" }
+            ]
+        },
+        { role: "assistant", content: "看到了", ts: 30, meme: "cat" }
+    ]);
+    assert.equal(rounds.length, 1);
+    assert.deepEqual(rounds[0].user.images, [
+        { file: "picture-one.webp", description: "旧图" },
+        { file: "picture-two.webp" }
+    ]);
+    assert.equal(rounds[0].assistant.meme, "cat");
+    assert.equal("images" in rounds[0].assistant, false);
+});
+
+test("chat image helpers restrict file types and read clipboard files/items", () => {
+    assert.equal(core.chatImageMediaType({ name: "A.PNG", type: "" }), "image/png");
+    assert.equal(core.chatImageMediaType({ name: "b.jpeg", type: "image/jpg" }), "image/jpeg");
+    assert.equal(core.chatImageMediaType({ name: "c.webp", type: "image/webp" }), "image/webp");
+    assert.equal(core.chatImageMediaType({ name: "d.gif", type: "" }), "image/gif");
+    assert.equal(core.chatImageMediaType({ name: "e.svg", type: "image/svg+xml" }), undefined);
+    assert.equal(core.chatImageMediaType({ name: "notes.txt", type: "text/plain" }), undefined);
+    const png = { name: "a.png", type: "image/png" };
+    const txt = { name: "a.txt", type: "text/plain" };
+    assert.deepEqual(core.chatImageFilesFromFileList([png, txt]), [png]);
+    const itemPng = { name: "b.png", type: "" };
+    const fromItems = core.chatImageFilesFromClipboard({
+        files: [],
+        items: [
+            { kind: "string", getAsFile: () => null },
+            { kind: "file", getAsFile: () => itemPng }
+        ]
+    });
+    assert.deepEqual(fromItems, [itemPng]);
+    assert.deepEqual(core.chatImageFilesFromClipboard({ files: [png], items: [] }), [png]);
+    assert.deepEqual(core.chatImageFilesFromClipboard({ files: [], items: [{ kind: "file", getAsFile: () => txt }] }), []);
+    assert.deepEqual(core.chatImageFilesFromClipboard(null), []);
+});
+
+test("readChatImageFile rejects unsupported and oversized files before reading", async () => {
+    await assert.rejects(
+        core.readChatImageFile({ name: "notes.txt", type: "text/plain" }),
+        (error) => error.code === "type"
+    );
+    await assert.rejects(
+        core.readChatImageFile({ name: "huge.png", type: "image/png", size: 12 * 1024 * 1024 + 1 }),
+        (error) => error.code === "size"
+    );
 });
 
 test("sidebar chat copy exists in both languages and keeps the history-view semantics", () => {
@@ -207,6 +266,7 @@ test("sidebar chat component gets locale from its runtime and renders children t
             refCount += 1;
             return { current: initial };
         },
+        memeImageUrl: (name, base, root) => base + "/pic/memes/" + encodeURIComponent(root) + "/" + encodeURIComponent(name) + ".png",
         t: (key) => key
     });
     const tree = Panel();
@@ -224,4 +284,71 @@ test("sidebar chat component gets locale from its runtime and renders children t
     assert.match(text, /在的/);
     assert.match(text, /sidebarChatSend/);
     assert.notEqual(tree?.props?.children, undefined);
+});
+
+test("sidebar chat renders archived images/memes and exposes all image input controls", () => {
+    const states = [
+        [{ id: "main", name: "絮", assetRoot: "main" }],
+        "main",
+        [
+            { role: "user", content: "看这个", ts: 10, images: [{ file: "picture-old.webp", description: "旧图" }] },
+            { role: "assistant", content: "看到了", ts: 10, meme: "cat" }
+        ],
+        5,
+        false,
+        false,
+        false,
+        "",
+        [],
+        null,
+        "",
+        [],
+        false,
+        false
+    ];
+    let stateIndex = 0;
+    const makePanel = buildSidebarChatPanel(
+        () => [],
+        async () => ({ ok: false }),
+        async () => {}
+    );
+    const Panel = makePanel({
+        h: (type, props) => ({ type, props: props ?? {} }),
+        useState(initial) {
+            const value = states[stateIndex];
+            stateIndex += 1;
+            return [value === undefined ? initial : value, () => {}];
+        },
+        useEffect() {},
+        useRef(initial) {
+            return { current: initial };
+        },
+        memeImageUrl: (name, base, root) => base + "/pic/memes/" + encodeURIComponent(root) + "/" + encodeURIComponent(name) + ".png",
+        t: (key) => key
+    });
+    const tree = Panel();
+    const nodes = [];
+    const walk = (node) => {
+        if (node === null || node === undefined || typeof node === "boolean") return;
+        if (Array.isArray(node)) {
+            node.forEach(walk);
+            return;
+        }
+        if (typeof node === "object") {
+            nodes.push(node);
+            if (node.props?.children) walk(node.props.children);
+        }
+    };
+    walk(tree);
+    const imageSrcs = nodes.filter((node) => node.type === "img").map((node) => node.props.src);
+    assert.ok(imageSrcs.includes("/dsh-pet-7340/chat-image?file=picture-old.webp"));
+    assert.ok(imageSrcs.includes("/dsh-pet-7340/pic/memes/main/cat.png"));
+    const linkHrefs = nodes.filter((node) => node.type === "a").map((node) => node.props.href);
+    assert.ok(linkHrefs.includes("/dsh-pet-7340/chat-image?file=picture-old.webp"));
+    assert.ok(nodes.some((node) => node.type === "input" && node.props.type === "file" && node.props.accept === "image/png,image/jpeg,image/webp,image/gif" && node.props.multiple === true));
+    assert.ok(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatUploadImage"));
+    assert.ok(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatScreenshot"));
+    assert.equal(typeof tree.props.onDragOver, "function");
+    assert.equal(typeof tree.props.onDrop, "function");
+    assert.equal(typeof tree.props.onPaste, "function");
 });
