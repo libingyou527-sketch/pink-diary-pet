@@ -7,6 +7,17 @@
 
 ---
 
+## 2026-12-15 · 记忆 UI 合并 / 删除能力清理
+
+- 代码提交：`d99708d`。
+- 右侧栏「桌宠对话」并入原记忆插件时间线：读取 `GET /dsh-pet-memory`，按当前宠物过滤；初始显示最近 10 条消息，每次「加载更早」增加 20 条；保留日期/时间分隔、来源标签、图片、表情、语音展示与 5 秒刷新；上传图片/截屏按钮位于输入框上方。
+- 删除/清空：移除右侧栏按轮勾选、删除所选、清空历史与确认条；host 的 `DELETE /chat`、`POST /chat/reset`、`GET/DELETE /chat/memory` 及对应数据层删除、孤儿清理、删除代数/块失效逻辑一并删除；QQ 路径不依赖这些接口。
+- `chatMemoryRounds`：设置页控件、客户端状态/保存字段/文案与相关测试移除；默认配置及 host/standalone 的读取移除，旧配置残留键被忽略、不生效；standalone 旧聊天链路使用固定 5 轮模型历史常量。
+- 独立插件：删除 `src/plugins/memory-viewer`，移除安装脚本拷贝，并从 `~/.dsh/profiles/desktop` 卸载 `dsh-pet-memory-viewer`（bundle、dependency 与 node_modules junction）。
+- 测试：`node --test "tests/*.test.mjs"` 72/72。DSH 重启后的真实 UI 冒烟尚未执行。
+
+---
+
 ## 前置门禁
 
 ### 门禁 1 · 备份与 git 基线（已完成 2026-12-14 22:17）

@@ -138,7 +138,6 @@ pink-diary-pet/
       pet-bridge/server.js       # dsh-pet ↔ QQ bridge
       pet-bridge/memory.js       # QQ 历史（严格累加）
     plugins/
-      memory-viewer/client.js    # 记忆查看器 UI（虚拟列表重构）
       pink-diary/
   assets/
     emojis/                      # 101 张原始表情

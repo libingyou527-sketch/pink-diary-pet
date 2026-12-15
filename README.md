@@ -79,7 +79,7 @@
   - 20 秒超时/失败回 `[视频解析失败，请稍后再试]`。
 
 - **两个面板**
-  - 记忆查看：DSH 侧栏查看对话，最近 10 条 + 加载更早，缩略图按需加载；
+  - 记忆查看：已并入 `dsh-xilian-core` 的右侧栏「桌宠对话」面板；初始显示最近 10 条消息，可「加载更早」每次增加 20 条，缩略图按需加载；
   - 粉色日记：按日期浏览、手动写、删除、让絮写一段、写今日总结（带去重）。
 
 ---
@@ -98,7 +98,6 @@ pink-diary-pet/
 │  └─ runtime/electron-helper/  # 桌面窗口（Electron）
 ├─ src/
 │  ├─ plugins/pink-diary/       # 日记面板（前端 + 空壳宿主）
-│  ├─ plugins/memory-viewer/    # 记忆面板（前端 + 空壳宿主）
 │  └─ qqbot/                    # qqbot 补丁镜像（仅归档，部署在 profile 的 node_modules）
 ├─ tools/
 │  ├─ gpt-sovits/               # 启动/停止/修剪脚本
@@ -251,7 +250,7 @@ node scripts/install.mjs --profile desktop --dry-run
 - 在 DSH 中打开桌宠；
 - 聊天、发图、拖拽图片；
 - 点击/拖拽桌宠进行互动；
-- 记忆查看器可查看历史。
+- 右侧栏「桌宠对话」可查看完整记忆时间线，并按「加载更早」分批展开。
 
 ### QQ 私聊
 
