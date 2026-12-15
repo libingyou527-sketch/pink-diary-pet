@@ -144,6 +144,7 @@ PetSprite.prototype.showBalanceNotice = function showBalanceNotice(state, manual
 // 工作状态气泡都不碰——气泡与动作是两把锁、分别释放（issue #122 第 5 条）。
 // 与浏览器端 clearWhisperBubble 同一语义。
 PetSprite.prototype.clearWhisper = function clearWhisper() {
+  this.whisperVoiceToken += 1;
   if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
   this.whisperTimer = null;
   this.whisperOn = false;
@@ -163,7 +164,7 @@ PetSprite.prototype.clearWhisper = function clearWhisper() {
 //     于是配置里缺 events.whisper 时，只弹气泡这条路照样走得通。
 //   - duration === 0 表示"这一条不显示"：**不动当前已在显示的气泡**
 //     （要收起它请用 POST /bubble/clear，两件事不重叠）。
-PetSprite.prototype.showWhisper = function showWhisper(text, image, url, duration, anim) {
+PetSprite.prototype.showWhisper = function showWhisper(text, image, url, duration, anim, voice) {
   let name = null;
   if (anim !== false) {
     const pool = this.animations.events?.whisper;
@@ -198,7 +199,18 @@ PetSprite.prototype.showWhisper = function showWhisper(text, image, url, duratio
   this.renderBubble();
   // 气泡定时消失（与动画解耦，与余额同一语义；重复触发先清旧定时器）
   if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
+  const voiceToken = ++this.whisperVoiceToken;
   this.whisperTimer = window.setTimeout(() => {
+    this.whisperTimer = null;
+    if (this.whisperVoiceToken !== voiceToken) return;
+    if (voice === true && S.isVoiceBusyForText(text, 'reply')) {
+      void S.whenVoiceIdle(text, 'reply').then(() => {
+        if (this.whisperVoiceToken !== voiceToken) return;
+        this.whisperOn = false;
+        this.renderBubble();
+      });
+      return;
+    }
     this.whisperOn = false;
     this.renderBubble();
   }, duration ?? BUBBLE_DURATION_MS);
@@ -315,7 +327,7 @@ function applySayLeaf(petId, leaf) {
   for (const s of sprites) {
     if (s.pet.id !== petId) continue;
     if (said.kind === 'clear') s.clearWhisper();
-    else s.showWhisper(said.text, said.image, said.url, said.duration, said.anim);
+    else s.showWhisper(said.text, said.image, said.url, said.duration, said.anim, said.voice);
   }
 }
 

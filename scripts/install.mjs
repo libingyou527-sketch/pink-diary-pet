@@ -83,7 +83,6 @@ copy(join(root, "src", "qqbot", "gateway"), join(qqDir, "dist", "gateway"));
 copy(join(root, "src", "qqbot", "pet-bridge"), join(qqDir, "dist", "pet-bridge"));
 copy(join(root, "src", "qqbot", "config.js"), join(qqDir, "dist", "config.js"));
 copy(join(root, "src", "plugins", "pink-diary"), join(modulesDir, "xu-pink-diary"));
-copy(join(root, "src", "plugins", "memory-viewer"), join(modulesDir, "dsh-pet-memory-viewer"));
 
 const runtimeConfig = {
     diaryDir,

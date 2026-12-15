@@ -624,7 +624,8 @@ function readSay(leaf$1) {
 		image: typeof d.image === "string" ? d.image : void 0,
 		url: typeof d.url === "string" ? d.url : void 0,
 		duration: typeof d.duration === "number" && Number.isFinite(d.duration) && d.duration >= 0 ? d.duration : void 0,
-		anim: typeof d.anim === "boolean" ? d.anim : void 0
+		anim: typeof d.anim === "boolean" ? d.anim : void 0,
+		voice: d.voice === true
 	};
 }
 function readWorkStatus(leaf$1) {
@@ -1426,6 +1427,7 @@ async function sendChat(baseUrl, text, images = [], videos = []) {
 	return { ok: true, text: typeof o.text === "string" ? o.text : "", voice: o.voice === true };
 }
 const VOICE_ENABLED_KEY = "dsh-pet-voice-enabled";
+const NOTIFY_VOICE_ENABLED_KEY = "dsh-pet-voice-notify-enabled";
 const GSV_VOICE = {
 	apiUrl: "http://127.0.0.1:9880",
 	refAudioPath: "D:\\tools\\GPT-SoVITS\\GPT-SoVITS-V2ProPlus-Windows-main\\refs\\cyrene_ref.wav",
@@ -1442,6 +1444,92 @@ const GSV_VOICE = {
 function isVoiceEnabled() {
 	try { return localStorage.getItem(VOICE_ENABLED_KEY) !== "0"; } catch { return true; }
 }
+function isNotifyVoiceEnabled() {
+	try { return localStorage.getItem(NOTIFY_VOICE_ENABLED_KEY) === "1"; } catch { return false; }
+}
+//#region voice-queue
+/**
+* Serialize reply and notification playback across every pet in this page.
+* The queue is deliberately independent of the browser audio element so the
+* server-visible behavior can be timing-tested with stub jobs.
+*/
+function createVoiceQueue(options = {}) {
+	const gapMs = Number.isFinite(options.gapMs) && options.gapMs >= 0 ? options.gapMs : 250;
+	const wait = typeof options.wait === "function" ? options.wait : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const jobs = [];
+	const waiters = [];
+	let active = null;
+	let nextId = 1;
+	let pumping = false;
+	const matches = (job, text, kind) => {
+		if (!text || job.text !== text) return false;
+		return kind === void 0 || job.kind === kind;
+	};
+	const hasMatching = (text, kind) => {
+		if (!text) return false;
+		return active !== null && matches(active, text, kind) || jobs.some((job) => matches(job, text, kind));
+	};
+	const settleWaiters = () => {
+		for (let index = waiters.length - 1; index >= 0; index--) {
+			const waiter = waiters[index];
+			if (hasMatching(waiter.text, waiter.kind)) continue;
+			waiters.splice(index, 1);
+			waiter.resolve();
+		}
+	};
+	const pump = async () => {
+		if (pumping) return;
+		pumping = true;
+		try {
+			while (jobs.length > 0) {
+				const job = jobs.shift();
+				active = job;
+				try {
+					await job.run();
+					job.ok = true;
+				} catch (error) {
+					job.ok = false;
+					job.error = error;
+				}
+				active = null;
+				settleWaiters();
+				job.resolve({
+					ok: job.ok === true,
+					...job.error === void 0 ? {} : { error: job.error }
+				});
+				if (jobs.length > 0) await wait(gapMs);
+			}
+		} finally {
+			pumping = false;
+		}
+		settleWaiters();
+	};
+	const enqueue = (job) => {
+		if (!job || typeof job.run !== "function") throw new TypeError("voice job requires run()");
+		const text = typeof job.text === "string" ? job.text : "";
+		const kind = typeof job.kind === "string" ? job.kind : "reply";
+		let settle;
+		const done = new Promise((resolve) => { settle = resolve; });
+		jobs.push({
+			id: nextId++,
+			text,
+			kind,
+			run: job.run,
+			resolve: settle
+		});
+		void pump();
+		return done;
+	};
+	const isBusyForText = (text, kind) => hasMatching(typeof text === "string" ? text : "", kind);
+	const whenIdle = (text, kind) => {
+		const value = typeof text === "string" ? text : "";
+		if (!hasMatching(value, kind)) return Promise.resolve();
+		return new Promise((resolve) => { waiters.push({ text: value, kind, resolve }); });
+	};
+	return { enqueue, isBusyForText, whenIdle };
+}
+//#endregion
+const voiceQueue = createVoiceQueue({ gapMs: 250 });
 function showVoiceFallback(url) {
 	try {
 		const old = document.querySelector(".dsh-pet-voice-fallback");
@@ -1459,39 +1547,170 @@ function showVoiceFallback(url) {
 		setTimeout(() => button.remove(), 15000);
 	} catch {}
 }
-async function playReplyVoice(text) {
-	if (!isVoiceEnabled() || !String(text || "").trim()) return;
+async function synthesizeVoice(text) {
+	const res = await fetch("/dsh-tts-api/speak", {
+		method: "POST",
+		headers: { "content-type": "application/json", accept: "application/json" },
+		body: JSON.stringify({
+			text,
+			provider: "gptsovits",
+			voice: "gsv",
+			custom: GSV_VOICE
+		}),
+		signal: AbortSignal.timeout(120000)
+	});
+	console.log("[dsh-pet-tts] speak status=" + res.status);
+	if (!res.ok) throw new Error("语音合成失败（HTTP " + res.status + "）");
+	const data = await res.json().catch(() => null);
+	const url = data && typeof data.url === "string" ? data.url : "";
+	if (!url) {
+		console.warn("[dsh-pet-tts] speak returned no url", data);
+		throw new Error("语音合成响应缺少 url");
+	}
+	return url;
+}
+async function playVoiceUrl(url, withFallback) {
+	const audio = new Audio(url);
 	try {
-		const res = await fetch("/dsh-tts-api/speak", {
-			method: "POST",
-			headers: { "content-type": "application/json", accept: "application/json" },
-			body: JSON.stringify({
-				text,
-				provider: "gptsovits",
-				voice: "gsv",
-				custom: GSV_VOICE
-			}),
-			signal: AbortSignal.timeout(120000)
-		});
-		console.log("[dsh-pet-tts] speak status=" + res.status);
-		if (!res.ok) return;
-		const data = await res.json().catch(() => null);
-		const url = data && typeof data.url === "string" ? data.url : "";
-		if (!url) {
-			console.warn("[dsh-pet-tts] speak returned no url", data);
-			return;
-		}
-		const audio = new Audio(url);
-		try {
-			await audio.play();
-			console.log("[dsh-pet-tts] playing " + url);
-		} catch (error) {
+		await audio.play();
+		console.log("[dsh-pet-tts] playing " + url);
+	} catch (error) {
+		if (withFallback) {
 			console.warn("[dsh-pet-tts] autoplay blocked; showing click fallback", error);
 			showVoiceFallback(url);
 		}
-	} catch (error) {
-		console.warn("[dsh-pet-tts] speak failed", error);
+		throw error;
 	}
+	await new Promise((resolve) => {
+		const finish = () => {
+			audio.onended = null;
+			audio.onerror = null;
+			audio.onpause = null;
+			resolve();
+		};
+		audio.onended = finish;
+		audio.onerror = finish;
+		audio.onpause = finish;
+	});
+}
+function playReplyVoice(text) {
+	if (!isVoiceEnabled() || !String(text || "").trim()) return Promise.resolve({ ok: false });
+	return voiceQueue.enqueue({
+		text: String(text),
+		kind: "reply",
+		run: async () => {
+			const url = await synthesizeVoice(text);
+			await playVoiceUrl(url, true);
+		}
+	});
+}
+function playNotificationVoice(text) {
+	const value = String(text || "").trim();
+	if (!value || !isVoiceEnabled() || !isNotifyVoiceEnabled()) return Promise.resolve({ ok: false });
+	return voiceQueue.enqueue({
+		text: value,
+		kind: "notify",
+		run: async () => {
+			const url = await synthesizeVoice(value);
+			await playVoiceUrl(url, false);
+		}
+	});
+}
+//#region speech-audio
+/** Encode 16 kHz mono float samples as canonical PCM16 WAV. */
+function encodePcm16Wav(samples) {
+	const bytes = new Uint8Array(44 + samples.length * 2);
+	const view = new DataView(bytes.buffer);
+	const text = (at, value) => { for (let i = 0; i < value.length; i++) bytes[at + i] = value.charCodeAt(i); };
+	text(0, "RIFF"); view.setUint32(4, bytes.length - 8, true); text(8, "WAVE"); text(12, "fmt ");
+	view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+	view.setUint32(24, 16000, true); view.setUint32(28, 32000, true);
+	view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, "data");
+	view.setUint32(40, samples.length * 2, true);
+	for (let i = 0; i < samples.length; i++) {
+		const value = Math.max(-1, Math.min(1, samples[i]));
+		view.setInt16(44 + i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+	}
+	return bytes;
+}
+function bytesToBase64(bytes) {
+	let text = "";
+	for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+	return btoa(text);
+}
+//#endregion
+function createSpeechRecording() {
+	let stream = null;
+	let recorder = null;
+	let context = null;
+	let chunks = [];
+	const dispose = async () => {
+		const currentRecorder = recorder;
+		const currentStream = stream;
+		const currentContext = context;
+		recorder = null;
+		stream = null;
+		context = null;
+		chunks = [];
+		if (currentRecorder && currentRecorder.state === "recording") {
+			try { currentRecorder.stop(); } catch {}
+		}
+		if (currentStream) for (const track of currentStream.getTracks()) track.stop();
+		if (currentContext && currentContext.state !== "closed") {
+			try { await currentContext.close(); } catch {}
+		}
+	};
+	const start = async () => {
+		const devices = navigator.mediaDevices;
+		if (!devices || typeof devices.getUserMedia !== "function") throw new Error("当前环境不支持麦克风");
+		if (typeof MediaRecorder === "undefined") throw new Error("当前环境不支持录音");
+		const AudioCtor = window.AudioContext || window.webkitAudioContext;
+		if (typeof AudioCtor !== "function") throw new Error("当前环境不支持录音");
+		try {
+			stream = await devices.getUserMedia({
+				audio: { echoCancellation: true, noiseSuppression: true },
+				video: false
+			});
+			context = new AudioCtor();
+			chunks = [];
+			recorder = new MediaRecorder(stream);
+			recorder.ondataavailable = (event) => { if (event.data && event.data.size > 0) chunks.push(event.data); };
+			recorder.onerror = () => {};
+			recorder.start();
+		} catch (error) {
+			await dispose();
+			throw error;
+		}
+	};
+	const stop = async (maxDurationSeconds = 120) => {
+		if (!recorder || !context || recorder.state !== "recording") {
+			await dispose();
+			throw new Error("没有正在录制");
+		}
+		try {
+			await new Promise((resolve, reject) => {
+				recorder.onstop = () => resolve();
+				recorder.onerror = () => reject(new Error("录音失败"));
+				recorder.stop();
+			});
+			const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+			if (blob.size === 0) throw new Error("没有录到声音");
+			const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+			const effectiveSeconds = Math.min(decoded.duration, maxDurationSeconds);
+			const OfflineCtor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+			if (typeof OfflineCtor !== "function") throw new Error("当前环境不支持音频转换");
+			const offline = new OfflineCtor(1, Math.max(1, Math.floor(effectiveSeconds * 16000)), 16000);
+			const source = offline.createBufferSource();
+			source.buffer = decoded;
+			source.connect(offline.destination);
+			source.start();
+			const rendered = await offline.startRendering();
+			return encodePcm16Wav(rendered.getChannelData(0));
+		} finally {
+			await dispose();
+		}
+	};
+	return { start, stop, dispose };
 }
 const CHAT_CSS = [
 	".dsh-pet-chat{position:fixed;z-index:2147483001;width:160px;max-width:80vw;",
@@ -1512,7 +1731,14 @@ const CHAT_CSS = [
 	".dsh-pet-chat-thumb.is-video{display:flex;align-items:center;justify-content:center;background:#eef2ff;color:#3451b2;font-size:11px;font-weight:600;text-align:center;overflow-wrap:anywhere}",
 	".dsh-pet-chat-video-status{display:none;padding:7px 10px 0;color:#3451b2;font-size:12px;line-height:1.4;white-space:normal;overflow-wrap:anywhere}",
 	".dsh-pet-chat-thumb button{position:absolute;right:0;top:0;width:16px;height:16px;border:0;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font-size:12px;line-height:16px;padding:0;cursor:pointer}",
-	".dsh-pet-chat.is-drop{outline:2px dashed rgba(59,130,246,.6);outline-offset:-3px}"
+	".dsh-pet-chat-hear{display:flex;align-items:center;gap:8px;padding:0 9px 8px}",
+	".dsh-pet-chat-hear-btn{border:1px solid rgba(52,81,178,.28);border-radius:999px;padding:3px 10px;background:#eef2ff;color:#3451b2;font:inherit;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}",
+	".dsh-pet-chat-hear-btn.is-recording{background:#fee2e2;border-color:rgba(220,38,38,.35);color:#b91c1c}",
+	".dsh-pet-chat-hear-status{font-size:11px;color:#6b7280;line-height:1.35;min-width:0;overflow-wrap:anywhere}",
+	".dsh-pet-chat.is-drop{outline:2px dashed rgba(59,130,246,.6);outline-offset:-3px}",
+	".dsh-pet-chat-tools{display:flex;align-items:center;gap:8px;padding:0 9px 8px}",
+	".dsh-pet-chat-tool-btn{border:1px solid rgba(0,0,0,.12);border-radius:999px;padding:3px 10px;background:#f7f7f7;color:#2b2b2b;font:inherit;font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}",
+	".dsh-pet-chat-tool-btn:disabled{opacity:.55;cursor:default}"
 ].join("");
 /** 输入框宽度自适应参数：初始小宽 → 随文本增宽 → 封顶后折行增高 */
 const CHAT_MIN_W = 160;
@@ -1572,23 +1798,48 @@ function mountChatDialog(opts) {
 	const err = document.createElement("div");
 	err.className = "dsh-pet-chat-err";
 	err.style.display = "none";
+	const hearBar = document.createElement("div");
+	hearBar.className = "dsh-pet-chat-hear";
+	const hearButton = document.createElement("button");
+	hearButton.type = "button";
+	hearButton.className = "dsh-pet-chat-hear-btn";
+	hearButton.textContent = "按住说话";
+	hearButton.title = "按住开始录音，松开后识别";
+	hearButton.setAttribute("aria-label", "按住说话");
+	const hearStatus = document.createElement("div");
+	hearStatus.className = "dsh-pet-chat-hear-status";
+	hearBar.appendChild(hearButton);
+	hearBar.appendChild(hearStatus);
+	const tools = document.createElement("div");
+	tools.className = "dsh-pet-chat-tools";
+	const pickButton = document.createElement("button");
+	pickButton.type = "button";
+	pickButton.className = "dsh-pet-chat-tool-btn";
+	pickButton.textContent = "上传图片";
+	pickButton.title = "选择图片文件";
+	pickButton.setAttribute("aria-label", "上传图片");
+	const shotButton = document.createElement("button");
+	shotButton.type = "button";
+	shotButton.className = "dsh-pet-chat-tool-btn";
+	shotButton.textContent = "截屏";
+	shotButton.title = "截取当前屏幕";
+	shotButton.setAttribute("aria-label", "截屏");
+	const fileInput = document.createElement("input");
+	fileInput.type = "file";
+	fileInput.accept = CHAT_IMAGE_ACCEPT;
+	fileInput.multiple = true;
+	fileInput.style.display = "none";
+	tools.appendChild(pickButton);
+	tools.appendChild(shotButton);
+	tools.appendChild(fileInput);
 	root.appendChild(videoStatus);
 	root.appendChild(preview);
 	root.appendChild(input);
+	root.appendChild(tools);
+	root.appendChild(hearBar);
 	root.appendChild(err);
 	document.body.appendChild(root);
 
-	const readImageFile = (file) => new Promise((resolve, reject) => {
-		if (!file || !String(file.type || "").startsWith("image/")) return reject(new Error("不是图片文件"));
-		if (file.size > 12 * 1024 * 1024) return reject(new Error("图片超过 12MB"));
-		const reader = new FileReader();
-		reader.onload = () => {
-			const dataUrl = String(reader.result || "");
-			resolve({ name: file.name || "image", mime: file.type || "image/png", data: dataUrl.replace(/^data:[^;]+;base64,/, ""), dataUrl });
-		};
-		reader.onerror = () => reject(new Error("读取图片失败"));
-		reader.readAsDataURL(file);
-	});
 	const readVideoFile = (file) => new Promise((resolve, reject) => {
 		let path = String(file?.path ?? "");
 		// Modern Electron removed File.path; DSH exposes the safe preload bridge.
@@ -1644,24 +1895,28 @@ function mountChatDialog(opts) {
 	};
 	const addFiles = (list) => {
 		const all = Array.from(list || []).filter(Boolean);
-		const imageFiles = all.filter((file) => String(file.type || "").startsWith("image/")).slice(0, Math.max(0, 4 - pendingImages.length));
+		const allImageFiles = chatImageFilesFromFileList(all);
+		const imageFiles = allImageFiles.slice(0, Math.max(0, CHAT_IMAGE_MAX_COUNT - pendingImages.length));
+		if (allImageFiles.length > imageFiles.length) {
+			err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+			err.style.display = "block";
+		}
 		const videoFiles = all.filter((file) => String(file.type || "").startsWith("video/") || /\.(mp4|mov|mkv|webm)$/i.test(String(file.name || ""))).slice(0, Math.max(0, 1 - pendingVideos.length));
 		if (imageFiles.length === 0 && videoFiles.length === 0) return;
 		const jobs = [];
-		if (imageFiles.length > 0) jobs.push(Promise.all(imageFiles.map(readImageFile)).then((items) => pendingImages.push(...items)));
+		if (imageFiles.length > 0) jobs.push(Promise.all(imageFiles.map(readChatImageFile)).then((items) => pendingImages.push(...items)));
 		if (videoFiles.length > 0) jobs.push(Promise.all(videoFiles.map(readVideoFile)).then((items) => pendingVideos.push(...items)));
 		Promise.all(jobs).then(renderImages).catch((error) => {
 			err.textContent = "附件读取失败：" + (error?.message ?? error);
 			err.style.display = "block";
 		});
 	};
-	input.addEventListener("paste", (event) => {
-		const files = event.clipboardData?.files;
-		if (files && files.length) {
-			event.preventDefault();
-			event.stopPropagation();
-			void addFiles(files);
-		}
+	root.addEventListener("paste", (event) => {
+		const imageFiles = chatImageFilesFromClipboard(event.clipboardData);
+		if (imageFiles.length === 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		void addFiles(imageFiles);
 	});
 	root.addEventListener("dragover", (event) => {
 		if (event.dataTransfer?.types?.includes("Files")) {
@@ -1680,6 +1935,46 @@ function mountChatDialog(opts) {
 			void addFiles(files);
 		}
 	});
+	pickButton.addEventListener("click", () => fileInput.click());
+	fileInput.addEventListener("change", () => {
+		const files = Array.from(fileInput.files || []);
+		fileInput.value = "";
+		if (files.length > 0) void addFiles(files);
+	});
+	let capturingShot = false;
+	shotButton.addEventListener("click", () => {
+		if (closed || sending || capturingShot) return;
+		if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+			err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+			err.style.display = "block";
+			return;
+		}
+		capturingShot = true;
+		shotButton.disabled = true;
+		shotButton.textContent = "截屏中…";
+		err.style.display = "none";
+		captureChatScreenshot().then((shot) => {
+			if (closed) return;
+			if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+				err.textContent = "一次最多发送 " + CHAT_IMAGE_MAX_COUNT + " 张图片";
+				err.style.display = "block";
+				return;
+			}
+			pendingImages.push(shot);
+			renderImages();
+		}).catch((error) => {
+			if (!closed) {
+				err.textContent = "截屏失败：" + (error?.message ?? error);
+				err.style.display = "block";
+			}
+		}).finally(() => {
+			capturingShot = false;
+			if (!closed) {
+				shotButton.disabled = false;
+				shotButton.textContent = "截屏";
+			}
+		});
+	});
 	if (Array.isArray(initialImages)) void addFiles(initialImages);
 	resizeInput();
 	const rr = root.getBoundingClientRect();
@@ -1687,9 +1982,145 @@ function mountChatDialog(opts) {
 	root.style.top = Math.max(c.y + 4, Math.min(y, c.y + c.h - rr.height - 4)) + "px";
 	let closed = false;
 	let sending = false;
+	const hearErrorMessage = (error) => {
+		if (!error) return "未知错误";
+		const name = error.name || "";
+		if (name === "NotAllowedError" || name === "SecurityError") return "没有麦克风权限";
+		if (name === "NotFoundError" || name === "OverconstrainedError") return "未找到麦克风";
+		return String(error.message || error);
+	};
+	let hearing = null;
+	const resetHearUi = () => {
+		hearButton.classList.remove("is-recording");
+		hearButton.textContent = "按住说话";
+		hearButton.removeAttribute("aria-busy");
+		hearStatus.textContent = "";
+	};
+	const showHearError = (message) => {
+		if (closed) return;
+		err.textContent = message;
+		err.style.display = "block";
+	};
+	const cancelHear = async () => {
+		const session = hearing;
+		hearing = null;
+		if (!session) return;
+		session.cancelled = true;
+		if (session.timer !== null) window.clearTimeout(session.timer);
+		session.abort?.abort();
+		try { await session.recorder.dispose(); } catch {}
+		resetHearUi();
+	};
+	const finishHear = async (session) => {
+		if (!session || session.finishing) return;
+		session.finishing = true;
+		if (session.timer !== null) {
+			window.clearTimeout(session.timer);
+			session.timer = null;
+		}
+		session.abort = new AbortController();
+		hearButton.classList.remove("is-recording");
+		hearButton.textContent = "识别中…";
+		hearButton.setAttribute("aria-busy", "true");
+		hearStatus.textContent = "正在识别…";
+		try {
+			const bytes = await session.recorder.stop(120);
+			if (closed || session.cancelled) return;
+			const response = await fetch("/dsh-pet-7340/voice/hear", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ audio: bytesToBase64(bytes) }),
+				signal: session.abort.signal
+			});
+			const data = await response.json().catch(() => null);
+			if (closed || session.cancelled) return;
+			if (!response.ok || !data || data.ok !== true) {
+				const prefix = data?.reason === "unsupported" ? "语音识别暂不可用：" : "语音识别失败：";
+				showHearError(prefix + (data?.message || data?.reason || ("HTTP " + response.status)));
+				return;
+			}
+			const text = typeof data.text === "string" ? data.text.trim() : "";
+			if (!text) {
+				showHearError("没有识别到语音");
+				return;
+			}
+			err.style.display = "none";
+			input.value = input.value ? input.value.replace(/\s*$/, " ") + text : text;
+			input.dispatchEvent(new Event("input"));
+			input.focus();
+		} catch (error) {
+			if (!closed && !session.cancelled) {
+				showHearError("语音识别失败：" + (error?.name === "AbortError" ? "已取消" : (error?.message || error)));
+			}
+		} finally {
+			if (hearing === session) hearing = null;
+			if (!closed) resetHearUi();
+		}
+	};
+	const beginHear = async (pointerId) => {
+		if (closed || sending || hearing) return;
+		err.style.display = "none";
+		const session = {
+			recorder: createSpeechRecording(),
+			pointerId,
+			started: false,
+			released: false,
+			cancelled: false,
+			finishing: false,
+			timer: null,
+			abort: null
+		};
+		hearing = session;
+		hearButton.classList.add("is-recording");
+		hearButton.textContent = "松开结束";
+		hearButton.setAttribute("aria-busy", "true");
+		hearStatus.textContent = "正在请求麦克风…";
+		try {
+			await session.recorder.start();
+			if (closed || session.cancelled || session.released) {
+				session.cancelled = true;
+				try { await session.recorder.dispose(); } catch {}
+				if (hearing === session) hearing = null;
+				if (!closed) resetHearUi();
+				return;
+			}
+			session.started = true;
+			hearStatus.textContent = "正在录音…松开结束";
+			session.timer = window.setTimeout(() => { void finishHear(session); }, 120000);
+		} catch (error) {
+			if (hearing === session) hearing = null;
+			if (!closed && !session.cancelled) {
+				resetHearUi();
+				showHearError("语音输入不可用：" + hearErrorMessage(error));
+			}
+		}
+	};
+	const onHearPointerDown = (event) => {
+		if (closed || sending || hearing) return;
+		if (event.pointerType === "mouse" && event.button !== 0) return;
+		event.preventDefault();
+		try { hearButton.setPointerCapture(event.pointerId); } catch {}
+		void beginHear(event.pointerId);
+	};
+	const onHearPointerUp = (event) => {
+		const session = hearing;
+		if (!session || session.pointerId !== event.pointerId) return;
+		if (!session.started) {
+			session.released = true;
+			return;
+		}
+		if (!session.finishing) void finishHear(session);
+	};
+	hearButton.addEventListener("pointerdown", onHearPointerDown);
+	window.addEventListener("pointerup", onHearPointerUp);
+	window.addEventListener("pointercancel", onHearPointerUp);
 	const close = () => {
 		if (closed) return;
 		closed = true;
+		void cancelHear();
+		hearButton.removeEventListener("pointerdown", onHearPointerDown);
+		window.removeEventListener("pointerup", onHearPointerUp);
+		window.removeEventListener("pointercancel", onHearPointerUp);
 		document.removeEventListener("mousedown", onDocPointerDown, true);
 		document.removeEventListener("keydown", onDocKeyDown, true);
 		root.remove();
@@ -1707,7 +2138,7 @@ function mountChatDialog(opts) {
 	document.addEventListener("mousedown", onDocPointerDown, true);
 	document.addEventListener("keydown", onDocKeyDown, true);
 	const doSend = () => {
-		if (closed || sending) return;
+		if (closed || sending || hearing) return;
 		const text = input.value.trim();
 		if ((!text && pendingImages.length === 0 && pendingVideos.length === 0) || sending) return;
 		sending = true;
@@ -2201,6 +2632,10 @@ function toast(title, body, icon, sessionId) {
 		const n = new Notification(title, opts);
 		wireNotificationClick(n, sessionId);
 	} catch {}
+	if (isNotifyVoiceEnabled()) {
+		const spoken = String(title || "") + (body ? "。" + truncate(body) : "");
+		void playNotificationVoice(spoken);
+	}
 }
 /** 帧 → toast 并发出（映射来自 shared；未知帧静默跳过）。
 * 帧里的 sessionId 一并透传：点击时据此跳到那条会话。 */
@@ -2445,10 +2880,14 @@ const zh = {
 	notifyToggleHint: "对话完成 / 生成失败 / 权限申请 / 用户选择，在窗口失焦时弹出系统级通知（桌面右下角）。",
 	voiceToggle: "语音朗读",
 	voiceToggleHint: "开启后，桌宠回答会异步生成 GPT-SoVITS 语音并自动播放；文字仍然先显示。关闭后完全不请求语音。",
+	voiceNotifyToggle: "通知播报",
+	voiceNotifyToggleHint: "系统通知真正弹出时，用 GPT-SoVITS 朗读通知标题和内容（默认关闭）。需要同时开启「语音朗读」，并且只在窗口失焦、通知权限已授予时触发。",
 	whisperImageToggle: "碎碎念配图",
 	whisperImageToggleHint: "碎碎念时从表情包池随机抽一张，连同那句话一起显示（图片映射在配置文件顶层 memes）。token：碎碎念本来就每次生成都要调一次模型，配图只是把抽中那张的名称+描述（约 100 字符 / ≈60 token）加进同一次请求，增量可忽略。",
 	chatImageToggle: "对话配图",
 	chatImageToggleHint: "对话时由 AI 按当前语境从表情包池挑一张配图（可不挑；图片映射在配置文件顶层 memes）。token：每条消息都要把整张清单附进请求，当前约 1.1k 字符（≈650 token，约碎碎念配图的 11 倍），并随图片数量线性增长；关掉则一个字符都不附。",
+	chatAnimationToggle: "对话动作联动",
+	chatAnimationToggleHint: "开启后，本地对话会把可表演的动作清单（animations.categories 下全部动作）交给模型；模型认为这句话确实在演某个动作时，会在回复末尾附上 [动作:名称]，宠物当场表演，没有合适的就只回文字。token：每条消息都会附整张清单；关闭则完全不附。默认关闭，全局默认所有宠物共用（pet pack 可在种类文件顶层单独覆盖），QQ 通道不参与。",
 	confineToggle: "锁定在当前屏幕",
 	confineToggleHint: "多屏用户：开了之后宠物只在当前所在那块屏幕内活动——甩出去的宠物只在松手时所在那块屏内弹（屏缝当墙，不飞到隔壁屏），自主漫游也只在当前所在那块屏内走（越出屏缝的那一步直接取消）。关掉则照常跨屏飞行 / 跨屏行走。只影响桌面模式——浏览器 overlay 本来就只在视口内活动。",
 	physicsTitle: "物理（拖拽抛掷手感）",
@@ -2497,9 +2936,6 @@ const zh = {
 	modelFieldHint: "选「跟随当前对话」= 用当前对话的模型；指定了但调用失败会自动回落到当前对话的模型重试一次。",
 	invalidModel: "请检查模型设置：服务商与模型要么都选，要么都留空（跟随当前对话）。",
 	modelCatalogFailed: "模型列表加载失败（刷新页面可重试）；当前配置值仍会原样保留。",
-	chatMemory: "对话历史条数",
-	chatMemoryHint: "每次对话请求携带的最近历史轮数（1 轮 = 1 问 1 答；0 = 不带历史，每句都是全新对话）。对话记忆本身全存不删，此值只决定截多少进上下文——越大越记得住，也越费 token。全局默认，所有宠物共用（pet pack 可在自己种类文件里单独覆盖）。",
-	invalidChatMemory: "请检查对话历史条数：需为 ≥ 0 的数字。",
 	chatImageLimit: "对话配图张数上限",
 	chatImageLimitHint: "对话时发给模型的表情包清单最多几张（「前 N 张」= 配置里写在前面的那 N 条，想让哪几张优先被发出去就把顺序往前挪）。整张清单是每条消息都要附的，token 随张数线性增长——张数一多就是纯烧钱，限制成前 N 张，模型只从这几张里挑。0 = 不限制（全部发）。内置默认 10。全局默认，所有宠物共用（pet pack 可在自己种类文件里覆盖）。只影响对话选图：碎碎念只带抽中的那一张。",
 	invalidChatImageLimit: "请检查对话配图张数上限：需为 ≥ 0 的数字（0 = 不限制）。",
@@ -2522,7 +2958,38 @@ const zh = {
 	uninstallStep1: "1. 先退出 DSH（桌面宠物随之退出）；不要在桌宠运行时删除上面的文件。",
 	uninstallStep2: "2. 卸载插件本体（终端执行，会同时从 profile 的 bundle 层移除）：",
 	uninstallStep3: "3. 按需删除上面的位置：缓存类删了无影响；「插件用户数据」删了会丢配置与对话记忆（想保留就先备份其中的 main-config.jsonc）。",
-	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet"
+	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet",
+	sidebarChatTitle: "桌宠对话",
+	sidebarChatGuide: "查看桌宠的本地对话记忆，或直接和桌宠聊天。",
+	sidebarChatRefresh: "刷新",
+	sidebarChatLoading: "加载中…",
+	sidebarChatNoPets: "还没有可用的桌宠。",
+	sidebarChatNoChat: "还没有对话记录。",
+	sidebarChatPetGroup: "桌宠",
+	sidebarChatYou: "你",
+	sidebarChatPetFallback: "桌宠",
+	sidebarChatToday: "今天",
+	sidebarChatYesterday: "昨天",
+	sidebarChatSystem: "系统",
+	sidebarChatSourceLocal: "本地",
+	sidebarChatLoadOlder: "加载更早的记录",
+	sidebarChatEmptyMessage: "（空消息）",
+	sidebarChatInputLabel: "输入消息",
+	sidebarChatPlaceholder: "和桌宠说点什么…",
+	sidebarChatSend: "发送",
+	sidebarChatSending: "发送中…",
+	sidebarChatUploadImage: "上传图片",
+	sidebarChatScreenshot: "截屏",
+	sidebarChatCapturing: "截屏中…",
+	sidebarChatRemoveImage: "移除图片",
+	sidebarChatImageAlt: "图片",
+	sidebarChatImageType: "只支持 PNG / JPEG / WebP / GIF 图片",
+	sidebarChatImageTooLarge: "单张图片不能超过 12MB",
+	sidebarChatImageTooMany: "一次最多发送 4 张图片",
+	sidebarChatImageReadFailed: "读取图片失败：{message}",
+	sidebarChatImageCaptureFailed: "截屏失败：{message}",
+	sidebarChatLoadFailed: "加载失败：{message}",
+	sidebarChatSendFailed: "发送失败：{message}"
 };
 const en = {
 	nav: "Pet Config",
@@ -2599,10 +3066,14 @@ const en = {
 	notifyToggleHint: "OS-level toasts (bottom-right of the desktop) for conversation completion, failures, permission requests, and questions — only while this window is unfocused.",
 	voiceToggle: "Voice playback",
 	voiceToggleHint: "After the reply text appears, generate GPT-SoVITS speech asynchronously and play it automatically. Off means no speech request at all.",
+	voiceNotifyToggle: "Speak notifications",
+	voiceNotifyToggleHint: "Read notification titles and bodies aloud with GPT-SoVITS when a system notification is shown (off by default). Requires Voice playback and only fires while the window is inactive with notification permission granted.",
 	whisperImageToggle: "Whisper images",
 	whisperImageToggleHint: "Attach one random meme from the pool to each whisper line (image mapping lives in the top-level `memes` config field). Tokens: a whisper already calls the model every cycle, so the image only appends the name + description of that one meme (~100 chars / ~60 tokens) to the same request — negligible.",
 	chatImageToggle: "Chat images",
 	chatImageToggleHint: "Let the AI pick one meme from the pool that fits the current context (optional; mapping lives in the top-level `memes` config field). Tokens: every message carries the whole catalog — currently ~1.1k chars (~650 tokens, about 11x the whisper case) and growing with the number of images; turning this off appends nothing at all.",
+	chatAnimationToggle: "Chat actions",
+	chatAnimationToggleHint: "When on, local chat sends the playable action list (all actions under animations.categories) to the model. If the reply genuinely performs one, the model appends an [动作:名称] marker and the pet performs it; otherwise it replies in text only. Tokens: every message carries the whole list; off appends nothing. Off by default, shared globally by all pets (a pet pack can override it in its own config file); QQ channels are not included.",
 	confineToggle: "Lock to the current screen",
 	confineToggleHint: "Multi-monitor: when on, the pet stays inside the screen it is currently on — a thrown pet bounces only inside the screen it was released on (screen seams act as walls, so it never flies to the neighbouring monitor), and autonomous wandering only walks within the screen it is currently on (a step that would cross the seam is simply cancelled). Turn this off to let it cross screens as usual. Desktop only — the browser overlay always stays inside the viewport anyway.",
 	physicsTitle: "Physics (drag & throw feel)",
@@ -2651,9 +3122,6 @@ const en = {
 	modelFieldHint: "\"Follow current conversation\" uses the conversation model; if a chosen model fails, the plugin falls back to the conversation model and retries once.",
 	invalidModel: "Check the model settings: pick both a provider and a model, or leave both empty (follow the current conversation).",
 	modelCatalogFailed: "Failed to load the model list (refresh the page to retry); your current values are kept as they are.",
-	chatMemory: "Chat history rounds",
-	chatMemoryHint: "How many recent rounds each chat request carries (1 round = 1 question + 1 answer; 0 = no history, every message starts fresh). The memory itself keeps everything — this only decides how much goes into the context: higher remembers more and costs more tokens. Global default, shared by every pet (a pet pack may override it in its own kind file).",
-	invalidChatMemory: "Check the chat history rounds: it must be a number ≥ 0.",
 	chatImageLimit: "Chat image limit",
 	chatImageLimitHint: "How many memes at most are listed to the model during chat (\"first N\" = the first N you wrote in the config, so move the ones you want sent to the front). That whole list is attached to every message and tokens grow linearly with the count, so a long list is pure burn; capping it to the first N makes the model pick only among those. 0 = no limit (send everything). Built-in default 10. Global default, shared by every pet (a pet pack may override it in its own kind file). Chat only — a whisper carries just the one meme it drew.",
 	invalidChatImageLimit: "Check the chat image limit: it must be a number ≥ 0 (0 = no limit).",
@@ -2676,7 +3144,38 @@ const en = {
 	uninstallStep1: "1. Quit DSH first (the desktop pet exits with it); do not delete these files while the pet is running.",
 	uninstallStep2: "2. Remove the plugin itself (run in a terminal; this also drops it from the profile bundle layer):",
 	uninstallStep3: "3. Delete the locations above as needed: cache folders are harmless; deleting \"plugin user data\" loses your config and chat memory (back up main-config.jsonc first if you want to keep it).",
-	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet"
+	uninstallCmd: "dsh plugin --profile {profile} remove dsh-pet",
+	sidebarChatTitle: "Pet chat",
+	sidebarChatGuide: "View your pet's local chat memory, or chat with your pet directly.",
+	sidebarChatRefresh: "Refresh",
+	sidebarChatLoading: "Loading…",
+	sidebarChatNoPets: "No pets available yet.",
+	sidebarChatNoChat: "No conversations yet.",
+	sidebarChatPetGroup: "Pets",
+	sidebarChatYou: "You",
+	sidebarChatPetFallback: "Pet",
+	sidebarChatToday: "Today",
+	sidebarChatYesterday: "Yesterday",
+	sidebarChatSystem: "System",
+	sidebarChatSourceLocal: "Local",
+	sidebarChatLoadOlder: "Load older messages",
+	sidebarChatEmptyMessage: "(empty message)",
+	sidebarChatInputLabel: "Message",
+	sidebarChatPlaceholder: "Say something to your pet…",
+	sidebarChatSend: "Send",
+	sidebarChatSending: "Sending…",
+	sidebarChatUploadImage: "Upload image",
+	sidebarChatScreenshot: "Screenshot",
+	sidebarChatCapturing: "Capturing…",
+	sidebarChatRemoveImage: "Remove image",
+	sidebarChatImageAlt: "Image",
+	sidebarChatImageType: "Only PNG, JPEG, WebP or GIF images are supported",
+	sidebarChatImageTooLarge: "Each image must be 12 MB or smaller",
+	sidebarChatImageTooMany: "Up to 4 images per message",
+	sidebarChatImageReadFailed: "Failed to read image: {message}",
+	sidebarChatImageCaptureFailed: "Screenshot failed: {message}",
+	sidebarChatLoadFailed: "Failed to load: {message}",
+	sidebarChatSendFailed: "Failed to send: {message}"
 };
 function makePetConfigSection(rt) {
 	const { h, useState, useEffect, useRef, useCallback, t } = rt;
@@ -3055,8 +3554,10 @@ function makePetConfigSection(rt) {
 		}, []);
 		const [notifyEnabled$1, setNotifyEnabled] = useState(true);
 		const [voiceEnabled, setVoiceEnabled] = useState(() => isVoiceEnabled());
+		const [notifyVoiceEnabled, setNotifyVoiceEnabled] = useState(() => isNotifyVoiceEnabled());
 		const [whisperImage, setWhisperImage] = useState(false);
 		const [chatImage, setChatImage] = useState(false);
+		const [chatAnimation, setChatAnimation] = useState(false);
 		const [confineScreen, setConfineScreen] = useState(false);
 		const [physics, setPhysics] = useState({ ...DEFAULT_PHYSICS });
 		const [font, setFont] = useState({ ...DEFAULT_FONT });
@@ -3068,7 +3569,6 @@ function makePetConfigSection(rt) {
 			provider: "",
 			model: ""
 		});
-		const [chatMemory, setChatMemory] = useState(5);
 		const [chatImageLimit, setChatImageLimit] = useState(10);
 		const [entryPrompt, setEntryPrompt] = useState("");
 		const [catalog, setCatalog] = useState(null);
@@ -3090,6 +3590,7 @@ function makePetConfigSection(rt) {
 			if (typeof m.notificationsEnabled === "boolean") setNotifyEnabled(m.notificationsEnabled);
 			if (typeof m.whisperImageEnabled === "boolean") setWhisperImage(m.whisperImageEnabled);
 			if (typeof m.chatImageEnabled === "boolean") setChatImage(m.chatImageEnabled);
+			if (typeof m.chatAnimationEnabled === "boolean") setChatAnimation(m.chatAnimationEnabled);
 			if (typeof m.confineToScreen === "boolean") setConfineScreen(m.confineToScreen);
 			if (m.physics && typeof m.physics === "object") setPhysics({
 				...DEFAULT_PHYSICS,
@@ -3109,8 +3610,6 @@ function makePetConfigSection(rt) {
 				provider: cm.provider,
 				model: cm.model
 			});
-			const cmr = Number(m.chatMemoryRounds);
-			if (Number.isFinite(cmr) && cmr >= 0) setChatMemory(cmr);
 			const cil = Number(m.chatImageLimit);
 			if (Number.isFinite(cil) && cil >= 0) setChatImageLimit(cil);
 		}, []);
@@ -3216,13 +3715,6 @@ function makePetConfigSection(rt) {
 				});
 				return false;
 			}
-			if (!Number.isFinite(chatMemory) || chatMemory < 0) {
-				setMsg({
-					kind: "err",
-					text: t("invalidChatMemory")
-				});
-				return false;
-			}
 			if (!Number.isFinite(chatImageLimit) || chatImageLimit < 0) {
 				setMsg({
 					kind: "err",
@@ -3254,11 +3746,11 @@ function makePetConfigSection(rt) {
 					notificationsEnabled: notifyEnabled$1,
 					whisperImageEnabled: whisperImage,
 					chatImageEnabled: chatImage,
+					chatAnimationEnabled: chatAnimation,
 					confineToScreen: confineScreen,
 					physics,
 					whisperModel,
 					chatModel,
-					chatMemoryRounds: chatMemory,
 					chatImageLimit,
 					font
 				};
@@ -3579,8 +4071,13 @@ function makePetConfigSection(rt) {
 								setVoiceEnabled(v);
 								try { localStorage.setItem(VOICE_ENABLED_KEY, v ? "1" : "0"); } catch {}
 							}),
+							toggleCell("voiceNotifyToggle", notifyVoiceEnabled, busy, (v) => {
+								setNotifyVoiceEnabled(v);
+								try { localStorage.setItem(NOTIFY_VOICE_ENABLED_KEY, v ? "1" : "0"); } catch {}
+							}),
 							toggleCell("whisperImageToggle", whisperImage, busy, setWhisperImage),
 							toggleCell("chatImageToggle", chatImage, busy, setChatImage),
+							toggleCell("chatAnimationToggle", chatAnimation, busy, setChatAnimation),
 							toggleCell("confineToggle", confineScreen, busy, setConfineScreen, true)
 						]
 					})]
@@ -3642,7 +4139,7 @@ function makePetConfigSection(rt) {
 						}),
 						h("div", {
 							className: "dsh-pet-cfg__grid4",
-							children: [globalNumField("chatMemory", chatMemory, setChatMemory), globalNumField("chatImageLimit", chatImageLimit, setChatImageLimit)]
+							children: [globalNumField("chatImageLimit", chatImageLimit, setChatImageLimit)]
 						})
 					]
 				}),
@@ -3948,6 +4445,8 @@ function makePetUI(rt) {
 		const bubbleTimerRef = useRef(null);
 		const [whisperBubbleOn, setWhisperBubbleOn] = useState(false);
 		const whisperBubbleTimerRef = useRef(null);
+		/** 气泡等语音结束的世代号：新气泡 / 清空 / 卸载都会让旧的等待回调作废。 */
+		const whisperVoiceTokenRef = useRef(0);
 		const [whisperText, setWhisperText] = useState(null);
 		const [whisperImage, setWhisperImage] = useState(void 0);
 		/** 配图的 url 形态（第三方自带地址；与 whisperImage 二选一，见 triggerWhisper） */
@@ -4202,6 +4701,7 @@ function makePetUI(rt) {
 		}, []);
 		useEffect(() => () => {
 			if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
+			whisperVoiceTokenRef.current += 1;
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
 		}, []);
 		useEffect(() => () => {
@@ -4318,7 +4818,7 @@ function makePetUI(rt) {
 				clearWhisperBubble();
 				return;
 			}
-			triggerWhisper(say.text, say.image, say.url, say.duration, say.anim);
+			triggerWhisper(say.text, say.image, say.url, say.duration, say.anim, say.voice);
 		}, [sayTick]);
 		const prevAnimSeqRef = useRef(0);
 		useEffect(() => {
@@ -4360,13 +4860,14 @@ function makePetUI(rt) {
 		*  **只动气泡**：正在播的动画、余额气泡、工作状态气泡都不碰——气泡与动作是两把锁、
 		*  分别释放（issue #122 第 5 条）。顺带清掉文本/配图，免得残留内容在下次渲染时闪一下。 */
 		const clearWhisperBubble = () => {
+			whisperVoiceTokenRef.current += 1;
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
 			whisperBubbleTimerRef.current = null;
 			setWhisperBubbleOn(false);
 			setWhisperText(null);
 			setWhisperImage(void 0);
 		};
-		const triggerWhisper = (text, image, url, duration, anim$1) => {
+		const triggerWhisper = (text, image, url, duration, anim$1, voiceRequested) => {
 			let name = null;
 			if (anim$1 !== false) {
 				const pool = petAnims.events?.whisper;
@@ -4388,7 +4889,19 @@ function makePetUI(rt) {
 			setWhisperUrl(url);
 			setWhisperBubbleOn(true);
 			if (whisperBubbleTimerRef.current !== null) window.clearTimeout(whisperBubbleTimerRef.current);
-			whisperBubbleTimerRef.current = window.setTimeout(() => setWhisperBubbleOn(false), duration ?? BUBBLE_DURATION_MS);
+			const voiceToken = ++whisperVoiceTokenRef.current;
+			whisperBubbleTimerRef.current = window.setTimeout(() => {
+				whisperBubbleTimerRef.current = null;
+				if (whisperVoiceTokenRef.current !== voiceToken) return;
+				if (voiceRequested === true && voiceQueue.isBusyForText(text, "reply")) {
+					void voiceQueue.whenIdle(text, "reply").then(() => {
+						if (whisperVoiceTokenRef.current !== voiceToken) return;
+						setWhisperBubbleOn(false);
+					});
+					return;
+				}
+				setWhisperBubbleOn(false);
+			}, duration ?? BUBBLE_DURATION_MS);
 		};
 		useEffect(() => {
 			const onResize = () => setCustomPos((prev) => prev ? { ...prev } : prev);
@@ -5592,6 +6105,7 @@ function makePetUI(rt) {
 								seq: (sayRef.current[petId]?.seq ?? 0) + 1
 							};
 							setSayTick((t) => t + 1);
+							sidebarChatRefreshEvents.publish(petId);
 						}
 					} else if (path.startsWith("pets.") && path.endsWith(".anim")) {
 						const petId = path.slice(5, -5);
@@ -5877,6 +6391,956 @@ function installSectionNavIcon(target) {
 }
 
 //#endregion
+//#region sidebar-chat-core
+/**
+ * Rightbar pet chat core: route builders, the memory snapshot reader and the
+ * timeline helpers used by the merged memory panel.
+ */
+const SIDEBAR_CHAT_ROUTE = "/dsh-pet-7340/chat";
+const SIDEBAR_MEMORY_ROUTE = "/dsh-pet-memory";
+const SIDEBAR_CHAT_TAB_ID = "dsh-xilian-core/pet-chat";
+const SIDEBAR_CHAT_TAB_KIND = "xilian-pet-chat";
+const SIDEBAR_CHAT_VISIBLE_INITIAL = 10;
+const SIDEBAR_CHAT_VISIBLE_STEP = 20;
+function sidebarChatSendUrl(petId) {
+	return SIDEBAR_CHAT_ROUTE + "?pet=" + encodeURIComponent(String(petId ?? "")) + "&surface=any";
+}
+const CHAT_IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const CHAT_IMAGE_ACCEPT = CHAT_IMAGE_MEDIA_TYPES.join(",");
+const CHAT_IMAGE_MAX_BYTES = 12 * 1024 * 1024;
+const CHAT_IMAGE_MAX_COUNT = 4;
+const CHAT_IMAGE_MEDIA_BY_EXT = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+	gif: "image/gif"
+};
+const SIDEBAR_CHAT_IMAGE_ROUTE = "/dsh-pet-7340/chat-image";
+const CHAT_SCREENSHOT_URL = "/dsh-pet-7340/screen-shot";
+function chatImageMediaType(file) {
+	const declared = String(file?.type || "").toLowerCase();
+	if (CHAT_IMAGE_MEDIA_TYPES.includes(declared)) return declared;
+	const name = String(file?.name || "");
+	const dot = name.lastIndexOf(".");
+	return dot < 0 ? undefined : CHAT_IMAGE_MEDIA_BY_EXT[name.slice(dot + 1).toLowerCase()];
+}
+function chatImageFilesFromFileList(list) {
+	const out = [];
+	for (const file of Array.from(list || [])) {
+		if (file && chatImageMediaType(file)) out.push(file);
+	}
+	return out;
+}
+function chatImageFilesFromClipboard(data) {
+	if (!data) return [];
+	const out = [];
+	const push = (file) => {
+		if (file && chatImageMediaType(file)) out.push(file);
+	};
+	if (data.files) for (const file of Array.from(data.files)) push(file);
+	if (out.length === 0 && data.items) {
+		for (const item of Array.from(data.items)) {
+			if (!item || item.kind !== "file" || typeof item.getAsFile !== "function") continue;
+			push(item.getAsFile());
+		}
+	}
+	return out;
+}
+function readChatImageFile(file) {
+	return new Promise((resolve, reject) => {
+		const mime = chatImageMediaType(file);
+		if (!file || mime === undefined) {
+			const error = new Error("只支持 PNG / JPEG / WebP / GIF 图片");
+			error.code = "type";
+			reject(error);
+			return;
+		}
+		if (Number(file.size) > CHAT_IMAGE_MAX_BYTES) {
+			const error = new Error("图片超过 12MB");
+			error.code = "size";
+			reject(error);
+			return;
+		}
+		const reader = new FileReader();
+		reader.onload = () => {
+			const dataUrl = String(reader.result || "");
+			resolve({
+				name: file.name || "image",
+				mime,
+				data: dataUrl.replace(/^data:[^;]+;base64,/, ""),
+				dataUrl
+			});
+		};
+		reader.onerror = () => {
+			const error = new Error("读取图片失败");
+			error.code = "read";
+			reject(error);
+		};
+		reader.readAsDataURL(file);
+	});
+}
+function sidebarChatImageUrl(file) {
+	return SIDEBAR_CHAT_IMAGE_ROUTE + "?file=" + encodeURIComponent(String(file ?? ""));
+}
+function sidebarChatImagesOf(message) {
+	const source = Array.isArray(message?.images)
+		? message.images
+		: message?.image && typeof message.image === "object" ? [message.image] : [];
+	const out = [];
+	for (const image of source) {
+		if (!image || typeof image !== "object") continue;
+		if (typeof image.file !== "string" || image.file.trim() === "") continue;
+		out.push({
+			file: image.file.trim(),
+			...(typeof image.description === "string" && image.description ? { description: image.description } : {})
+		});
+	}
+	return out;
+}
+const SIDEBAR_TIME_PREFIX_RE = /^\[\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*/;
+const SIDEBAR_EMOJI_TAG_RE = /\[表情\s*[:：]\s*([^\]]+)\]/g;
+const SIDEBAR_TWO_HOURS = 2 * 60 * 60 * 1000;
+function sidebarChatTextOf(value) {
+	if (typeof value === "string") return value;
+	if (value === null || value === undefined) return "";
+	if (Array.isArray(value)) {
+		return value.map((part) => {
+			if (typeof part === "string") return part;
+			if (part && typeof part.text === "string") return part.text;
+			return JSON.stringify(part);
+		}).join("\n");
+	}
+	if (typeof value === "object") {
+		return typeof value.text === "string" ? value.text : JSON.stringify(value, null, 2);
+	}
+	return String(value);
+}
+function sidebarChatMessageTimestamp(message) {
+	const numeric = Number(message?.ts);
+	if (Number.isFinite(numeric) && numeric > 0) return numeric;
+	const match = /^\[(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\]/.exec(sidebarChatTextOf(message?.content));
+	if (!match) return 0;
+	const now = new Date();
+	const date = new Date(now.getFullYear(), Number(match[1]) - 1, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5]));
+	if (date.getTime() > now.getTime() + 24 * 60 * 60 * 1000) date.setFullYear(now.getFullYear() - 1);
+	return date.getTime();
+}
+function sidebarChatStripTimePrefix(value) {
+	return sidebarChatTextOf(value).replace(SIDEBAR_TIME_PREFIX_RE, "");
+}
+function sidebarChatDayKey(ts) {
+	const date = new Date(ts);
+	if (Number.isNaN(date.getTime())) return "";
+	return date.getFullYear() + "-" + (date.getMonth() + 1) + "-" + date.getDate();
+}
+function sidebarChatFormatClock(ts) {
+	const date = new Date(ts);
+	if (Number.isNaN(date.getTime())) return "";
+	return String(date.getHours()).padStart(2, "0") + ":" + String(date.getMinutes()).padStart(2, "0");
+}
+function sidebarChatDayLabel(ts, t) {
+	const date = new Date(ts);
+	if (Number.isNaN(date.getTime())) return "";
+	const now = new Date();
+	const day = sidebarChatDayKey(ts);
+	if (day === sidebarChatDayKey(now.getTime())) return String(t("sidebarChatToday"));
+	if (day === sidebarChatDayKey(now.getTime() - 24 * 60 * 60 * 1000)) return String(t("sidebarChatYesterday"));
+	const options = { month: "long", day: "numeric" };
+	if (date.getFullYear() !== now.getFullYear()) options.year = "numeric";
+	try {
+		return new Intl.DateTimeFormat(undefined, options).format(date);
+	} catch {
+		return date.getFullYear() + "-" + (date.getMonth() + 1) + "-" + date.getDate();
+	}
+}
+function sidebarChatContentParts(value) {
+	const text = sidebarChatStripTimePrefix(value);
+	const parts = [];
+	let cursor = 0;
+	const matcher = new RegExp(SIDEBAR_EMOJI_TAG_RE.source, "g");
+	let match;
+	while ((match = matcher.exec(text)) !== null) {
+		if (match.index > cursor) parts.push({ type: "text", text: text.slice(cursor, match.index) });
+		parts.push({ type: "emoji", name: String(match[1] || "").trim(), raw: match[0] });
+		cursor = match.index + match[0].length;
+	}
+	if (cursor < text.length) parts.push({ type: "text", text: text.slice(cursor) });
+	return { text, parts };
+}
+function sidebarChatAudioSource(message) {
+	const candidates = [
+		message?.audioUrl,
+		message?.voiceUrl,
+		message?.audio,
+		message?.voice,
+		message?.audioFile,
+		message?.voiceFile
+	];
+	for (const candidate of candidates) {
+		if (typeof candidate === "string" && candidate.trim() !== "") return candidate.trim();
+		if (candidate && typeof candidate === "object") {
+			const url = candidate.url || candidate.src || candidate.href;
+			if (typeof url === "string" && url.trim() !== "") return url.trim();
+		}
+	}
+	return "";
+}
+function sidebarChatBuildTimeline(messages) {
+	const items = [];
+	let lastDay = "";
+	let lastTs = 0;
+	(Array.isArray(messages) ? messages : []).forEach((message, index) => {
+		const ts = sidebarChatMessageTimestamp(message);
+		if (ts > 0) {
+			const day = sidebarChatDayKey(ts);
+			if (day && day !== lastDay) {
+				items.push({ type: "day", key: "day:" + day, ts, day });
+				lastDay = day;
+				lastTs = 0;
+			} else if (lastTs > 0 && ts - lastTs > SIDEBAR_TWO_HOURS) {
+				items.push({ type: "time", key: "time:" + day + ":" + ts, ts });
+			}
+		}
+		items.push({ type: "message", key: "message:" + index + ":" + (message?.ts || ""), message, ts, index });
+		if (ts > 0) lastTs = ts;
+	});
+	return items;
+}
+function sidebarChatMemoryMessages(payload, petId, assetRoot) {
+	const data = payload && payload.ok === true ? payload.data : null;
+	const id = typeof petId === "string" ? petId : "";
+	if (!data || typeof data !== "object" || id === "") return [];
+	const leaves = [];
+	const addLeaf = (leaf) => {
+		if (leaf && Array.isArray(leaf.messages)) leaves.push(leaf.messages);
+	};
+	if (typeof assetRoot === "string" && assetRoot !== "") {
+		const bucket = data[assetRoot];
+		if (bucket && typeof bucket === "object") addLeaf(bucket[id]);
+	}
+	for (const entry of Object.keys(data)) {
+		const byPet = data[entry];
+		if (byPet && typeof byPet === "object" && !Array.isArray(byPet)) addLeaf(byPet[id]);
+	}
+	if (leaves.length > 0) return leaves[0];
+	if (Array.isArray(data.messages)) return data.messages;
+	return [];
+}
+function sidebarChatVisibleSlice(messages, visibleCount) {
+	const list = Array.isArray(messages) ? messages : [];
+	const count = Math.max(0, Math.floor(Number(visibleCount) || 0));
+	const visible = list.slice(Math.max(0, list.length - count));
+	return { visible, hasOlder: list.length > visible.length };
+}
+const sidebarChatRefreshEvents = (() => {
+	const listeners = new Set();
+	return {
+		subscribe(listener) {
+			if (typeof listener !== "function") return () => {};
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		publish(petId) {
+			for (const listener of [...listeners]) {
+				try {
+					listener(petId);
+				} catch (error) {
+					console.warn("[dsh-pet] 对话面板刷新通知失败", error);
+				}
+			}
+		}
+	};
+})();
+function registerSidebarChatTab(ctx, options) {
+	const tabs = ctx.get?.("sidebarRightTabs");
+	if (!tabs || typeof tabs.register !== "function") {
+		console.warn("[dsh-pet] 右侧栏不可用：没有 sidebarRightTabs 服务，桌宠对话标签未注册");
+		return () => {};
+	}
+	const disposeType = tabs.register({
+		id: options.id,
+		kind: options.kind,
+		title: options.title,
+		guide: options.guide
+	});
+	let disposeSlot = null;
+	if (ctx.slots && typeof ctx.slots.inject === "function") {
+		disposeSlot = ctx.slots.inject("sidebar.right.pane.tab", function* () {
+			yield ctx.slots.register({
+				name: "sidebar.right.pane.tab",
+				key: options.id,
+				order: 100
+			}, options.component);
+		});
+	}
+	return () => {
+		try {
+			if (typeof disposeSlot === "function") disposeSlot();
+		} catch {}
+		try {
+			if (typeof disposeType === "function") disposeType();
+		} catch {}
+	};
+}
+//#endregion
+
+//#region sidebar-chat-api
+async function sidebarChatLoadPets() {
+	const res = await fetch("/dsh-pet-7340/config", { cache: "no-store" });
+	const merged = await res.json().catch(() => null);
+	if (!res.ok) throw new Error("HTTP " + res.status);
+	if (!merged || typeof merged !== "object" || Array.isArray(merged)) throw new Error("配置响应非法");
+	return flattenConfigPets(merged)
+		.filter((pet) => pet && typeof pet.id === "string" && pet.id.trim() !== "")
+		.map((pet) => ({
+			id: pet.id,
+			name: typeof pet.name === "string" && pet.name.trim() !== "" ? pet.name.trim() : pet.id,
+			assetRoot: typeof pet.assetRoot === "string" ? pet.assetRoot : ""
+		}));
+}
+async function sidebarChatLoadMemory() {
+	const res = await fetch(SIDEBAR_MEMORY_ROUTE, {
+		cache: "no-store",
+		headers: { accept: "application/json" }
+	});
+	const body = await res.json().catch(() => null);
+	if (!res.ok) throw new Error("HTTP " + res.status);
+	if (!body || typeof body !== "object") throw new Error("memory response invalid");
+	return body;
+}
+async function captureChatScreenshot() {
+	const res = await fetch(CHAT_SCREENSHOT_URL, { method: "POST" });
+	const body = await res.json().catch(() => null);
+	if (!res.ok || !body || body.ok !== true || !body.image || typeof body.image.data !== "string") {
+		throw new Error(typeof body?.message === "string" && body.message ? body.message : "截图失败");
+	}
+	const mime = typeof body.image.mime === "string" && body.image.mime ? body.image.mime : "image/jpeg";
+	const name = typeof body.image.name === "string" && body.image.name ? body.image.name : "screen.jpg";
+	return {
+		name,
+		mime,
+		data: body.image.data,
+		dataUrl: "data:" + mime + ";base64," + body.image.data
+	};
+}
+//#endregion
+
+//#region sidebar-chat-css
+const SIDEBAR_CHAT_CSS = [
+	".dsh-xilian-chat{box-sizing:border-box;display:flex;flex-direction:column;height:100%;min-height:0;gap:8px;padding:12px;color:var(--dsw-alias-label-primary);font:inherit}",
+	".dsh-xilian-chat.is-drop{outline:2px dashed var(--dsw-alias-brand-primary);outline-offset:-3px}",
+	".dsh-xilian-chat *{box-sizing:border-box}",
+	".dsh-xilian-chat-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-tabs{display:flex;flex-wrap:wrap;gap:6px;flex:1 1 auto;min-width:0}",
+	".dsh-xilian-chat-tab{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);padding:3px 10px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-tab:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-tab[aria-pressed=true]{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-tab:disabled,.dsh-xilian-chat-btn:disabled,.dsh-xilian-chat-send:disabled{opacity:.55;cursor:default}",
+	".dsh-xilian-chat-btn{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);padding:4px 10px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-error{flex:0 0 auto;border-radius:8px;padding:8px;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-error{color:var(--dsw-alias-state-error-primary);border:1px solid var(--dsw-alias-state-error-primary)}",
+	".dsh-xilian-chat-list{display:flex;flex:1 1 auto;flex-direction:column;gap:8px;min-height:0;overflow-y:auto;padding-right:2px}",
+	".dsh-xilian-chat-text{max-width:100%;border-radius:8px;padding:4px 8px;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-images{display:flex;flex-wrap:wrap;gap:6px;max-width:100%}",
+	".dsh-xilian-chat-image{display:block;border-radius:8px;overflow:hidden;border:1px solid var(--dsw-alias-border-l1);line-height:0}",
+	".dsh-xilian-chat-image img{display:block;max-width:160px;max-height:160px;width:auto;height:auto;object-fit:cover;background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-empty{padding:24px 4px;color:var(--dsw-alias-label-secondary);text-align:center;line-height:1.6}",
+	".dsh-xilian-chat-line{display:flex;align-items:flex-start;gap:8px;min-width:0}",
+	".dsh-xilian-chat-line.is-user{flex-direction:row-reverse}",
+	".dsh-xilian-chat-line.is-system{justify-content:center}",
+	".dsh-xilian-chat-avatar{flex:0 0 auto;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);font-size:11px;font-weight:600;line-height:1}",
+	".dsh-xilian-chat-avatar.is-user{background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.28)}",
+	".dsh-xilian-chat-avatar.is-assistant{background:rgba(236,72,153,.14);border-color:rgba(236,72,153,.24)}",
+	".dsh-xilian-chat-line-body{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:82%}",
+	".dsh-xilian-chat-line.is-user .dsh-xilian-chat-line-body{align-items:flex-end}",
+	".dsh-xilian-chat-line.is-system .dsh-xilian-chat-line-body{align-items:center;max-width:100%}",
+	".dsh-xilian-chat-line-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4}",
+	".dsh-xilian-chat-source{border:1px solid var(--dsw-alias-border-l2);border-radius:999px;padding:0 5px;font-size:10px;line-height:1.5;opacity:.8}",
+	".dsh-xilian-chat-line .dsh-xilian-chat-text{max-width:100%;border-radius:8px;padding:4px 8px;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".dsh-xilian-chat-line.is-user .dsh-xilian-chat-text{align-self:flex-end;background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-line.is-assistant .dsh-xilian-chat-text{background:var(--dsw-alias-bg-layer-1)}",
+	".dsh-xilian-chat-line.is-system .dsh-xilian-chat-text{background:transparent;color:var(--dsw-alias-label-secondary);text-align:center}",
+	".dsh-xilian-chat-line.is-user .dsh-xilian-chat-images{align-self:flex-end}",
+	".dsh-xilian-chat-line .dsh-xilian-chat-images{align-self:flex-start}",
+	".dsh-xilian-chat-day{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4;margin:2px 0}",
+	".dsh-xilian-chat-day::before,.dsh-xilian-chat-day::after{content:\"\";flex:1 1 auto;height:1px;background:var(--dsw-alias-border-l1)}",
+	".dsh-xilian-chat-gap{text-align:center;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4;margin:1px 0}",
+	".dsh-xilian-chat-load-older{align-self:center;margin:2px 0 4px}",
+	".dsh-xilian-chat-emoji{display:inline-block;width:18px;height:18px;margin:0 1px;vertical-align:-4px;object-fit:contain}",
+	".dsh-xilian-chat-audio{display:block;width:100%;max-width:260px;height:32px}",
+	".dsh-xilian-chat-pending{display:flex;flex-wrap:wrap;gap:6px;flex:0 0 auto}",
+	".dsh-xilian-chat-pending-item{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--dsw-alias-border-l1)}",
+	".dsh-xilian-chat-pending-img{display:block;width:100%;height:100%;object-fit:cover}",
+	".dsh-xilian-chat-pending-remove{position:absolute;top:2px;right:2px;width:18px;height:18px;border:0;border-radius:999px;background:rgba(0,0,0,.6);color:#fff;font:inherit;line-height:18px;padding:0;cursor:pointer}",
+	".dsh-xilian-chat-pending-remove:disabled{opacity:.55;cursor:default}",
+	".dsh-xilian-chat-composer{display:flex;align-items:flex-end;gap:8px;flex:0 0 auto}",
+	".dsh-xilian-chat-input{flex:1 1 auto;min-width:0;min-height:40px;max-height:140px;resize:vertical;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);padding:6px 8px;font:inherit;line-height:1.45}",
+	".dsh-xilian-chat-input::placeholder{color:var(--dsw-alias-label-secondary)}",
+	".dsh-xilian-chat-input:disabled{opacity:.55}",
+	".dsh-xilian-chat-send{flex:0 0 auto;border:1px solid var(--dsw-alias-brand-primary);border-radius:8px;background:transparent;color:var(--dsw-alias-brand-primary);padding:6px 12px;font:inherit;line-height:1.45;cursor:pointer}",
+	".dsh-xilian-chat-send:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}",
+	".dsh-xilian-chat-tools{display:flex;flex-wrap:wrap;gap:8px;flex:0 0 auto}"
+].join("");
+function injectSidebarChatCss() {
+	if (typeof document === "undefined") return () => {};
+	const id = "dsh-pet/sidebar-chat";
+	if (document.querySelector("style[data-plugin-css=\"" + id + "\"]") !== null) return () => {};
+	const tag = document.createElement("style");
+	tag.dataset.plugin = "dsh-pet";
+	tag.dataset.pluginCss = id;
+	tag.textContent = SIDEBAR_CHAT_CSS;
+	document.head.appendChild(tag);
+	return () => {
+		if (tag.isConnected) tag.remove();
+	};
+}
+//#endregion
+
+//#region sidebar-chat-ui
+function makeSidebarChatPanel(rt) {
+	const { useState, useEffect, useRef, t, memeImageUrl } = rt;
+	// `rt.h` is react/jsx-runtime's `jsx(type, props, maybeKey)`: its third
+	// argument is a key, never children. Normalize the three-argument form
+	// used below so every render tree actually carries its children.
+	const h = (type, props, children) => children === void 0
+		? rt.h(type, props)
+		: rt.h(type, { ...(props ?? {}), children });
+	return function SidebarChatPanel() {
+		const [pets, setPets] = useState([]);
+		const [petId, setPetId] = useState("");
+		const [memory, setMemory] = useState(null);
+		const [loading, setLoading] = useState(true);
+		const [sending, setSending] = useState(false);
+		const [error, setError] = useState("");
+		const [loadError, setLoadError] = useState("");
+		const [visibleCount, setVisibleCount] = useState(SIDEBAR_CHAT_VISIBLE_INITIAL);
+		const [draft, setDraft] = useState("");
+		const [pendingImages, setPendingImages] = useState([]);
+		const [capturing, setCapturing] = useState(false);
+		const [dragOver, setDragOver] = useState(false);
+		const aliveRef = useRef(true);
+		const busyRef = useRef(false);
+		const petIdRef = useRef("");
+		const loadSeqRef = useRef(0);
+		const listRef = useRef(null);
+		const fileInputRef = useRef(null);
+		const capturingRef = useRef(false);
+		const stickRef = useRef(true);
+		const olderScrollRef = useRef(null);
+		const loadMemoryRef = useRef(() => {});
+		const text = (key) => String(t(key));
+		const failText = (key, error) => String(t(key, {
+			message: error instanceof Error ? error.message : String(error ?? "")
+		}));
+
+		async function loadMemory() {
+			const seq = ++loadSeqRef.current;
+			try {
+				const payload = await sidebarChatLoadMemory();
+				if (!aliveRef.current || seq !== loadSeqRef.current) return;
+				if (payload && payload.ok === true) {
+					setMemory(payload);
+					setLoadError("");
+					return;
+				}
+				setMemory(payload && typeof payload === "object" ? payload : null);
+				const errorCode = payload && typeof payload === "object" ? payload.error : "";
+				if (errorCode === "missing") {
+					setLoadError("");
+					return;
+				}
+				const detail = payload?.detail || payload?.message || errorCode || "memory response invalid";
+				setLoadError(failText("sidebarChatLoadFailed", detail));
+			} catch (memoryError) {
+				if (aliveRef.current && seq === loadSeqRef.current) {
+					setLoadError(failText("sidebarChatLoadFailed", memoryError));
+				}
+			}
+		}
+		loadMemoryRef.current = loadMemory;
+
+		async function refreshAll(options = {}) {
+			if (busyRef.current) return;
+			setError("");
+			setLoading(true);
+			try {
+				const nextPets = await sidebarChatLoadPets();
+				if (!aliveRef.current) return;
+				const preferred = options.preferredPetId === void 0 ? petIdRef.current : options.preferredPetId;
+				const nextPetId = nextPets.some((pet) => pet.id === preferred) ? preferred : (nextPets[0]?.id ?? "");
+				if (nextPetId !== petIdRef.current) {
+					setPendingImages([]);
+					setDragOver(false);
+				}
+				petIdRef.current = nextPetId;
+				setPets(nextPets);
+				setPetId(nextPetId);
+				if (nextPetId === "") {
+					setMemory(null);
+					setLoadError("");
+					return;
+				}
+				await loadMemory();
+			} catch (configError) {
+				if (aliveRef.current) setError(failText("sidebarChatLoadFailed", configError));
+			} finally {
+				if (aliveRef.current) setLoading(false);
+			}
+		}
+
+		useEffect(() => {
+			aliveRef.current = true;
+			void refreshAll({ preferredPetId: "" });
+			const unsubscribe = sidebarChatRefreshEvents.subscribe((changedPetId) => {
+				if (busyRef.current || changedPetId !== petIdRef.current) return;
+				void loadMemoryRef.current();
+			});
+			const timer = setInterval(() => {
+				if (busyRef.current) return;
+				if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+				void loadMemoryRef.current();
+			}, 5e3);
+			return () => {
+				aliveRef.current = false;
+				loadSeqRef.current += 1;
+				clearInterval(timer);
+				unsubscribe();
+			};
+		}, []);
+
+		useEffect(() => {
+			petIdRef.current = petId;
+			setVisibleCount(SIDEBAR_CHAT_VISIBLE_INITIAL);
+			stickRef.current = true;
+			olderScrollRef.current = null;
+		}, [petId]);
+
+		useEffect(() => {
+			const el = listRef.current;
+			if (el === null) return;
+			const older = olderScrollRef.current;
+			if (older !== null) {
+				olderScrollRef.current = null;
+				el.scrollTop = older.top + Math.max(0, el.scrollHeight - older.height);
+				return;
+			}
+			if (stickRef.current) el.scrollTop = el.scrollHeight;
+		});
+
+		const imageErrorText = (imageError) => {
+			if (imageError?.code === "type") return text("sidebarChatImageType");
+			if (imageError?.code === "size") return text("sidebarChatImageTooLarge");
+			return failText("sidebarChatImageReadFailed", imageError);
+		};
+		const addImageFiles = async (files) => {
+			if (busyRef.current || capturingRef.current || loading || petIdRef.current === "") return;
+			const source = Array.from(files || []).filter(Boolean);
+			if (source.length === 0) return;
+			const imageFiles = chatImageFilesFromFileList(source);
+			if (imageFiles.length === 0) {
+				setError(text("sidebarChatImageType"));
+				return;
+			}
+			const available = Math.max(0, CHAT_IMAGE_MAX_COUNT - pendingImages.length);
+			if (available === 0) {
+				setError(text("sidebarChatImageTooMany"));
+				return;
+			}
+			const selected = imageFiles.slice(0, available);
+			if (imageFiles.length > selected.length) setError(text("sidebarChatImageTooMany"));
+			else setError("");
+			try {
+				const items = await Promise.all(selected.map(readChatImageFile));
+				if (!aliveRef.current) return;
+				setPendingImages((previous) => [...previous, ...items].slice(0, CHAT_IMAGE_MAX_COUNT));
+			} catch (imageError) {
+				if (aliveRef.current) setError(imageErrorText(imageError));
+			}
+		};
+		const removePendingImage = (index) => {
+			if (busyRef.current || capturingRef.current || loading) return;
+			setPendingImages((previous) => previous.filter((_, itemIndex) => itemIndex !== index));
+		};
+		const addScreenshot = async () => {
+			if (busyRef.current || capturingRef.current || loading || petIdRef.current === "") return;
+			if (pendingImages.length >= CHAT_IMAGE_MAX_COUNT) {
+				setError(text("sidebarChatImageTooMany"));
+				return;
+			}
+			setError("");
+			capturingRef.current = true;
+			setCapturing(true);
+			try {
+				const shot = await captureChatScreenshot();
+				if (!aliveRef.current) return;
+				setPendingImages((previous) => previous.length >= CHAT_IMAGE_MAX_COUNT ? previous : [...previous, shot]);
+			} catch (captureError) {
+				if (aliveRef.current) setError(failText("sidebarChatImageCaptureFailed", captureError));
+			} finally {
+				capturingRef.current = false;
+				if (aliveRef.current) setCapturing(false);
+			}
+		};
+		const selectPet = (id) => {
+			if (busyRef.current || capturingRef.current || loading || sending || id === petIdRef.current) return;
+			setError("");
+			setPendingImages([]);
+			setDragOver(false);
+			setVisibleCount(SIDEBAR_CHAT_VISIBLE_INITIAL);
+			petIdRef.current = id;
+			setPetId(id);
+		};
+		const doSend = async () => {
+			const id = petIdRef.current;
+			const message = draft.trim();
+			const images = pendingImages.map(({ name, mime, data }) => ({ name, mime, data }));
+			if (id === "" || (message === "" && images.length === 0) || loading || busyRef.current || capturingRef.current) return;
+			setError("");
+			busyRef.current = true;
+			setSending(true);
+			let ok = false;
+			try {
+				const result = await sendChat(sidebarChatSendUrl(id), message, images);
+				if (!aliveRef.current) return;
+				if (!result.ok) {
+					setError(failText("sidebarChatSendFailed", result.message || result.reason));
+					return;
+				}
+				ok = true;
+				if (petIdRef.current === id) {
+					setDraft("");
+					setPendingImages([]);
+				}
+				if (result.voice === true) void playReplyVoice(result.text);
+			} catch (sendError) {
+				if (aliveRef.current) setError(failText("sidebarChatSendFailed", sendError));
+			} finally {
+				busyRef.current = false;
+				if (aliveRef.current) setSending(false);
+			}
+			if (ok && aliveRef.current) await loadMemoryRef.current();
+		};
+		const onDraftKeyDown = (event) => {
+			if (event.key !== "Enter" || event.shiftKey) return;
+			if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return;
+			event.preventDefault();
+			if (!busyRef.current) void doSend();
+		};
+
+		const currentPet = pets.find((pet) => pet.id === petId);
+		const petLabel = currentPet?.name || currentPet?.id || text("sidebarChatPetFallback");
+		const allMessages = sidebarChatMemoryMessages(memory, petId, currentPet?.assetRoot);
+		const { visible: visibleMessages, hasOlder } = sidebarChatVisibleSlice(allMessages, visibleCount);
+		const timeline = sidebarChatBuildTimeline(visibleMessages);
+		const locked = loading || sending || capturing;
+		const noPet = petId === "";
+		const controlsLocked = locked || noPet;
+
+		const loadOlder = () => {
+			if (!hasOlder) return;
+			const el = listRef.current;
+			if (el !== null) olderScrollRef.current = { top: el.scrollTop, height: el.scrollHeight };
+			stickRef.current = false;
+			setVisibleCount((value) => Math.min(allMessages.length, value + SIDEBAR_CHAT_VISIBLE_STEP));
+		};
+		const pictureLink = (src, title, key) => h("a", {
+			key,
+			className: "dsh-xilian-chat-image",
+			href: src,
+			target: "_blank",
+			rel: "noreferrer noopener",
+			title: title || text("sidebarChatImageAlt")
+		}, h("img", {
+			src,
+			alt: text("sidebarChatImageAlt"),
+			loading: "lazy"
+		}));
+		const assistantMeme = (meme) => {
+			if (typeof meme !== "string" || meme === "") return null;
+			const root = currentPet?.assetRoot || currentPet?.id || "";
+			return pictureLink(memeImageUrl(meme, "/dsh-pet-7340", root), text("sidebarChatImageAlt"), "meme");
+		};
+		const renderMessage = (message, index, key) => {
+			const role = message?.role === "user" || message?.role === "system" ? message.role : "assistant";
+			const isUser = role === "user";
+			const isSystem = role === "system";
+			const images = sidebarChatImagesOf(message);
+			const audio = sidebarChatAudioSource(message);
+			const content = sidebarChatContentParts(message?.content);
+			const hasText = content.parts.some((part) => part.type === "emoji" || String(part.text || "").trim() !== "");
+			const meme = !isUser && !isSystem && typeof message?.meme === "string" && message.meme !== ""
+				? assistantMeme(message.meme)
+				: null;
+			const roleName = isUser ? text("sidebarChatYou") : isSystem ? text("sidebarChatSystem") : petLabel;
+			const avatarName = isUser ? text("sidebarChatYou") : petLabel;
+			const sourceLabel = message?.source === "qq" ? "QQ" : message?.source === "local" ? text("sidebarChatSourceLocal") : "";
+			const meta = h("div", { key: "meta", className: "dsh-xilian-chat-line-meta" }, [
+				h("span", { key: "role", children: roleName }),
+				sourceLabel === "" ? null : h("span", {
+					key: "source",
+					className: "dsh-xilian-chat-source",
+					children: sourceLabel
+				})
+			].filter(Boolean));
+			const imagesNode = images.length === 0 ? null : h("div", {
+				key: "images",
+				className: "dsh-xilian-chat-images"
+			}, images.map((image, imageIndex) => pictureLink(
+				sidebarChatImageUrl(image.file),
+				image.description,
+				"image-" + imageIndex
+			)));
+			const audioNode = audio === "" ? null : h("audio", {
+				key: "audio",
+				className: "dsh-xilian-chat-audio",
+				controls: true,
+				preload: "none",
+				src: audio
+			});
+			const textNode = hasText
+				? h("div", { key: "text", className: "dsh-xilian-chat-text" }, content.parts.map((part, partIndex) => (
+					part.type === "emoji"
+						? h("img", {
+							key: "emoji:" + partIndex + ":" + part.name,
+							className: "dsh-xilian-chat-emoji",
+							src: "/dsh-pet-7340/emoji/" + encodeURIComponent(part.name),
+							alt: part.raw,
+							loading: "lazy"
+						})
+						: h("span", { key: "text:" + partIndex, children: part.text })
+				)))
+				: (images.length === 0 && audio === "" && meme === null)
+					? h("div", { key: "text", className: "dsh-xilian-chat-text", children: text("sidebarChatEmptyMessage") })
+					: null;
+			const body = h("div", {
+				key: "body",
+				className: "dsh-xilian-chat-line-body"
+			}, [meta, imagesNode, audioNode, textNode, meme].filter(Boolean));
+			return h("div", {
+				key,
+				className: "dsh-xilian-chat-line is-" + role,
+				"data-role": role
+			}, [
+				isSystem ? null : h("div", {
+					key: "avatar",
+					className: "dsh-xilian-chat-avatar " + (isUser ? "is-user" : "is-assistant"),
+					"aria-hidden": true,
+					children: avatarName.slice(0, 1)
+				}),
+				body
+			].filter(Boolean));
+		};
+		const timelineNodes = timeline.map((item) => {
+			if (item.type === "day") return h("div", {
+				key: item.key,
+				className: "dsh-xilian-chat-day",
+				children: sidebarChatDayLabel(item.ts, t)
+			});
+			if (item.type === "time") return h("div", {
+				key: item.key,
+				className: "dsh-xilian-chat-gap",
+				children: sidebarChatFormatClock(item.ts)
+			});
+			return renderMessage(item.message, item.index, item.key);
+		});
+		const onListScroll = (event) => {
+			const el = event.currentTarget;
+			if (!el) return;
+			stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+		};
+		const notices = [loadError, error].filter(Boolean);
+		const noticeNode = notices.length === 0 ? null : h("div", {
+			key: "error",
+			className: "dsh-xilian-chat-error",
+			role: "alert",
+			children: notices.join("\n")
+		});
+		const onDragOverFiles = (event) => {
+			if (!event.dataTransfer?.types || !Array.from(event.dataTransfer.types).includes("Files")) return;
+			event.preventDefault();
+			event.stopPropagation();
+			if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+			if (!controlsLocked && !capturing) setDragOver(true);
+		};
+		const onDragLeaveFiles = (event) => {
+			if (event.relatedTarget && event.currentTarget?.contains?.(event.relatedTarget)) return;
+			setDragOver(false);
+		};
+		const onDropFiles = (event) => {
+			const files = event.dataTransfer?.files;
+			if (!files || files.length === 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			setDragOver(false);
+			if (!controlsLocked && !capturing) void addImageFiles(Array.from(files));
+		};
+		const onPasteImages = (event) => {
+			const imageFiles = chatImageFilesFromClipboard(event.clipboardData);
+			if (imageFiles.length === 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			if (!controlsLocked && !capturing) void addImageFiles(imageFiles);
+		};
+		let listChildren;
+		if (timelineNodes.length > 0) {
+			listChildren = hasOlder
+				? [h("button", {
+					key: "older",
+					type: "button",
+					className: "dsh-xilian-chat-btn dsh-xilian-chat-load-older",
+					onClick: loadOlder,
+					children: text("sidebarChatLoadOlder")
+				}), ...timelineNodes]
+				: timelineNodes;
+		} else if (loading) {
+			listChildren = h("div", {
+				key: "loading",
+				className: "dsh-xilian-chat-empty",
+				children: text("sidebarChatLoading")
+			});
+		} else if (pets.length === 0) {
+			listChildren = h("div", {
+				key: "no-pets",
+				className: "dsh-xilian-chat-empty",
+				children: text("sidebarChatNoPets")
+			});
+		} else if (notices.length === 0) {
+			listChildren = h("div", {
+				key: "empty",
+				className: "dsh-xilian-chat-empty",
+				children: text("sidebarChatNoChat")
+			});
+		}
+
+		return h("div", {
+			className: "dsh-xilian-chat" + (dragOver ? " is-drop" : ""),
+			"aria-busy": String(loading || sending || capturing),
+			onDragOver: onDragOverFiles,
+			onDragLeave: onDragLeaveFiles,
+			onDrop: onDropFiles,
+			onPaste: onPasteImages
+		}, [
+			h("div", { key: "top", className: "dsh-xilian-chat-top" }, [
+				pets.length === 0 ? null : h("div", {
+					key: "tabs",
+					className: "dsh-xilian-chat-tabs",
+					role: "group",
+					"aria-label": text("sidebarChatPetGroup")
+				}, pets.map((pet) => h("button", {
+					key: pet.id,
+					type: "button",
+					className: "dsh-xilian-chat-tab",
+					"aria-pressed": String(pet.id === petId),
+					disabled: locked,
+					onClick: () => selectPet(pet.id),
+					children: pet.name || pet.id
+				}))),
+				h("button", {
+					key: "refresh",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					disabled: locked,
+					onClick: () => void refreshAll({}),
+					children: text("sidebarChatRefresh")
+				})
+			].filter(Boolean)),
+			noticeNode,
+			h("div", {
+				key: "list",
+				className: "dsh-xilian-chat-list",
+				ref: listRef,
+				onScroll: onListScroll
+			}, listChildren),
+			pendingImages.length === 0 ? null : h("div", {
+				key: "pending",
+				className: "dsh-xilian-chat-pending"
+			}, pendingImages.map((image, index) => h("div", {
+				key: "pending-" + index,
+				className: "dsh-xilian-chat-pending-item"
+			}, [
+				h("img", {
+					key: "img",
+					className: "dsh-xilian-chat-pending-img",
+					src: image.dataUrl,
+					alt: image.name || text("sidebarChatImageAlt")
+				}),
+				h("button", {
+					key: "remove",
+					type: "button",
+					className: "dsh-xilian-chat-pending-remove",
+					title: text("sidebarChatRemoveImage"),
+					"aria-label": text("sidebarChatRemoveImage"),
+					disabled: locked,
+					onClick: () => removePendingImage(index),
+					children: "×"
+				})
+			]))),
+			h("div", { key: "tools", className: "dsh-xilian-chat-tools" }, [
+				h("button", {
+					key: "upload",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					title: text("sidebarChatUploadImage"),
+					disabled: controlsLocked || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onClick: () => fileInputRef.current?.click(),
+					children: text("sidebarChatUploadImage")
+				}),
+				h("button", {
+					key: "shot",
+					type: "button",
+					className: "dsh-xilian-chat-btn",
+					title: text("sidebarChatScreenshot"),
+					disabled: controlsLocked || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onClick: () => void addScreenshot(),
+					children: capturing ? text("sidebarChatCapturing") : text("sidebarChatScreenshot")
+				}),
+				h("input", {
+					key: "file",
+					type: "file",
+					accept: CHAT_IMAGE_ACCEPT,
+					multiple: true,
+					style: { display: "none" },
+					ref: fileInputRef,
+					disabled: controlsLocked || pendingImages.length >= CHAT_IMAGE_MAX_COUNT,
+					onChange: (event) => {
+						const files = Array.from(event.target.files || []);
+						event.target.value = "";
+						void addImageFiles(files);
+					},
+					"aria-label": text("sidebarChatUploadImage")
+				})
+			]),
+			h("div", { key: "composer", className: "dsh-xilian-chat-composer" }, [
+				h("textarea", {
+					key: "input",
+					className: "dsh-xilian-chat-input",
+					value: draft,
+					rows: 2,
+					maxLength: 2e3,
+					placeholder: text("sidebarChatPlaceholder"),
+					"aria-label": text("sidebarChatInputLabel"),
+					disabled: controlsLocked,
+					onChange: (event) => setDraft(String(event.target.value ?? "")),
+					onKeyDown: onDraftKeyDown
+				}),
+				h("button", {
+					key: "send",
+					type: "button",
+					className: "dsh-xilian-chat-send",
+					disabled: controlsLocked || sending || (draft.trim() === "" && pendingImages.length === 0),
+					onClick: () => void doSend(),
+					children: sending ? text("sidebarChatSending") : text("sidebarChatSend")
+				})
+			])
+		]);
+	};
+}
+//#endregion
+
 //#region src/client/app.ts
 function makeFactory() {
 	return (require) => {
@@ -6021,6 +7485,69 @@ function makeFactory() {
 					inject: () => ({ t })
 				}, PetConfigSection);
 			});
+			try {
+				const SidebarChatPanel = makeSidebarChatPanel({
+					h,
+					useState,
+					useEffect,
+					useRef,
+					memeImageUrl,
+					t
+				});
+				const SidebarChatIcon = ({ size = 24 } = {}) => h("svg", {
+					width: size,
+					height: size,
+					viewBox: "0 0 24 24",
+					fill: "none",
+					"aria-hidden": "true",
+					children: [
+						h("path", {
+							key: "bubble",
+							d: "M5.5 5.25h13a2.25 2.25 0 0 1 2.25 2.25v7.5a2.25 2.25 0 0 1-2.25 2.25H11.5l-4.25 3v-3h-1.75a2.25 2.25 0 0 1-2.25-2.25V7.5a2.25 2.25 0 0 1 2.25-2.25Z",
+							stroke: "currentColor",
+							strokeWidth: 1.5,
+							strokeLinejoin: "round"
+						}),
+						h("path", {
+							key: "lines",
+							d: "M7.5 9.25h9M7.5 12.25h6",
+							stroke: "currentColor",
+							strokeWidth: 1.5,
+							strokeLinecap: "round"
+						})
+					]
+				});
+				ctx.effect(() => {
+					const disposeCss = injectSidebarChatCss();
+					let disposeTab = () => {};
+					try {
+						disposeTab = registerSidebarChatTab(ctx, {
+							id: SIDEBAR_CHAT_TAB_ID,
+							kind: SIDEBAR_CHAT_TAB_KIND,
+							title: () => t("sidebarChatTitle"),
+							component: SidebarChatPanel,
+							guide: [{
+								id: "pet-chat",
+								order: 400,
+								title: () => t("sidebarChatTitle"),
+								description: () => t("sidebarChatGuide"),
+								icon: SidebarChatIcon
+							}]
+						});
+					} catch (registerError) {
+						console.error("[dsh-pet] 右侧栏对话面板注册失败（已忽略，不影响启动）：", registerError);
+					}
+					return () => {
+						try {
+							disposeTab();
+						} finally {
+							disposeCss();
+						}
+					};
+				}, "dsh-pet: sidebar chat tab");
+			} catch (initError) {
+				console.error("[dsh-pet] 右侧栏对话面板初始化失败（已忽略，不影响启动）：", initError);
+			}
 		}
 		module.exports = {
 			apply,

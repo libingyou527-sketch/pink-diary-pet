@@ -34,6 +34,11 @@ function normalizeMessage(message) {
     };
 }
 
+/** A block whose source messages were deleted/cleared is kept on disk but is no longer retrievable. */
+function isInvalidated(block) {
+    return Boolean(block && (block.invalidated === true || Number(block.invalidatedAt) > 0));
+}
+
 function keywordsOf(messages) {
     const counts = new Map();
     for (const message of messages) {
@@ -99,16 +104,19 @@ export function createMemoryBlockStore({ filePath }) {
         return run;
     };
 
-    const list = async (scopes) => {
+    const list = async (scopes, options = {}) => {
         const ledger = await load();
         const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
-        return ledger.blocks.filter((block) => allowed.has(block.scope));
+        return ledger.blocks.filter((block) =>
+            allowed.has(block.scope) && (options.includeInvalid === true || !isInvalidated(block)));
     };
 
-    const get = async (blockId, scopes) => {
+    const get = async (blockId, scopes, options = {}) => {
         const allowed = new Set((Array.isArray(scopes) ? scopes : [scopes]).filter(isMemoryScope));
         const ledger = await load();
-        return ledger.blocks.find((block) => block.id === blockId && allowed.has(block.scope)) ?? null;
+        return ledger.blocks.find((block) =>
+            block.id === blockId && allowed.has(block.scope) &&
+            (options.includeInvalid === true || !isInvalidated(block))) ?? null;
     };
 
     const create = async ({ scope, messages, topic, summary, keywords, tier = 1, parentBlockIds = [], status = "pending" }) => {

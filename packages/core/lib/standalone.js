@@ -53,8 +53,7 @@ const ID_FORBIDDEN = /[\\/:\x00-\x1f]/;
 * **所有条目**的默认值；种类文件 `pet/<名>-config.json` 仍可在自己顶层覆盖（写了就用自己那份）。
 *
 * 判据：这几个是**用户级「成本 / 偏好 / 环境 / 节奏」参数**，不是「这个种类长什么样」——
-*   - `chatMemoryRounds`：带多少历史进上下文 = token 成本
-*   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
+ *   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
 *   - `whisperImageEnabled` / `chatImageEnabled`：要不要把表情包清单附进请求 = token 成本
 *   - `chatImageLimit`：对话那张清单**最多几张**——同属 token 成本（清单每条消息都附）
 *   - `eventsRefreshSec`：多久调一次模型 / 拉一次余额 = 成本与节奏。注意它内部两个键的**消费端**
@@ -81,7 +80,6 @@ const GLOBAL_DEFAULT_KEYS = [
 	"whisperImageEnabled",
 	"chatImageEnabled",
 	"chatImageLimit",
-	"chatMemoryRounds",
 	"whisperModel",
 	"chatModel",
 	"eventsRefreshSec"
@@ -238,10 +236,6 @@ function workStatusTextsValid(value) {
 function topFieldValid(key, value) {
 	switch (key) {
 		case "whisperPrompt": return typeof value === "string" && value.length > 0;
-		case "chatMemoryRounds": {
-			const n = Number(value);
-			return Number.isFinite(n) && n >= 0;
-		}
 		case "chatImageLimit": {
 			const n = Number(value);
 			return Number.isFinite(n) && n >= 0;
@@ -504,8 +498,6 @@ function saveUserConfig(raw, existing) {
 	if (wm !== void 0 && !modelSelectionValid(wm)) return null;
 	const cm = o.chatModel;
 	if (cm !== void 0 && !modelSelectionValid(cm)) return null;
-	const cmr = o.chatMemoryRounds;
-	if (cmr !== void 0 && !topFieldValid("chatMemoryRounds", cmr)) return null;
 	const cil = o.chatImageLimit;
 	if (cil !== void 0 && !topFieldValid("chatImageLimit", cil)) return null;
 	const cleanModel = (v) => ({
@@ -521,7 +513,6 @@ function saveUserConfig(raw, existing) {
 	if (fo !== void 0) outConfig.font = fo;
 	if (wm !== void 0) outConfig.whisperModel = cleanModel(wm);
 	if (cm !== void 0) outConfig.chatModel = cleanModel(cm);
-	if (cmr !== void 0) outConfig.chatMemoryRounds = Number(cmr);
 	if (cil !== void 0) outConfig.chatImageLimit = Number(cil);
 	const bodyOwned = new Set(["pets"]);
 	if (ne !== void 0) bodyOwned.add("notificationsEnabled");
@@ -532,7 +523,6 @@ function saveUserConfig(raw, existing) {
 	if (fo !== void 0) bodyOwned.add("font");
 	if (wm !== void 0) bodyOwned.add("whisperModel");
 	if (cm !== void 0) bodyOwned.add("chatModel");
-	if (cmr !== void 0) bodyOwned.add("chatMemoryRounds");
 	if (cil !== void 0) bodyOwned.add("chatImageLimit");
 	if (existing && typeof existing === "object") for (const key of Object.keys(existing)) {
 		if (bodyOwned.has(key)) continue;
@@ -4091,12 +4081,8 @@ function apply(ctx) {
 		id: String(found.pet.id ?? ""),
 		now: new Date()
 	});
-	/** 对话记忆轮数（1 轮 = 1 问 1 答）：该宠物**所属条目**的 chatMemoryRounds（合并器已填默认非负数字）。
-	*  同样收**已解析的条目配置**：两个调用方都已经拿到 `findPetInstance` 的结果。 */
-	const memoryRounds = (conf) => {
-		const v = Number(conf.chatMemoryRounds);
-		return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 5;
-	};
+	/** Standalone 旧聊天链路固定带最近 5 轮进模型上下文；不再读取配置。 */
+	const STANDALONE_CHAT_HISTORY_ROUNDS = 5;
 	/** 生成/返回某宠物的一句碎碎念（周期 GET 与菜单手动触发共用的同一逻辑）：
 	*  每只宠物独立生成（人设 = 它自己的 whisperPrompt，没写回落到所属条目）。生成成功就写进 S 的 pets.<id>.say——
 	*  碎碎念 / 命令气泡 / 对话回复在前端本来就是**同一条展示链路**（同一个 triggerWhisper、
@@ -4143,13 +4129,12 @@ function apply(ctx) {
 			reason: "unknown-pet",
 			message: "没有这只桌宠：" + petId
 		};
-		const rounds = memoryRounds(found.conf);
 		const system = petSystemPrompt(found);
 		const pool = found.conf.chatImageEnabled === true ? limitPool(readMemePool(found.conf.memes, memeDirsFor(found.entry)), Number(found.conf.chatImageLimit)) : [];
 		const mem = await readMemory();
 		const bucket = mem[found.entry] ??= {};
 		const entry = bucket[petId] ??= { messages: [] };
-		const list = sliceMemoryRounds(entry.messages, rounds);
+		const list = sliceMemoryRounds(entry.messages, STANDALONE_CHAT_HISTORY_ROUNDS);
 		const generated = await generateChat(ctx, system, list, text, pool, configuredModel(found.conf, "chatModel"));
 		if (!generated.ok) return generated;
 		const now = Date.now();
@@ -5537,7 +5522,7 @@ function apply(ctx) {
 						obj: {
 							ok: false,
 							reason: "bad-request",
-							message: "rounds 必须是 0–200 的整数（不传则用配置）"
+							message: "rounds 必须是 0–200 的整数（不传则返回全部）"
 						}
 					};
 					roundsOverride = n;
@@ -5551,15 +5536,14 @@ function apply(ctx) {
 					const mem = await readMemory();
 					const bucket = mem[who.entry] ?? {};
 					const list = (bucket[petId$1]?.messages ?? []).slice();
-					const rounds = roundsOverride ?? memoryRounds(who.conf);
-					const messages = sliceMemoryRounds(list, rounds);
+					const messages = roundsOverride === null ? list : sliceMemoryRounds(list, roundsOverride);
 					return {
 						kind: "json",
 						status: 200,
 						obj: {
 							ok: true,
 							messages,
-							rounds
+							rounds: roundsOverride
 						}
 					};
 				}

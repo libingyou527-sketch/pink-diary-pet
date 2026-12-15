@@ -17,8 +17,14 @@ import { createMemoryBlockStore } from "./memory-blocks.js";
 import { createStructuredSummaryWorker } from "./memory-summary.js";
 import { prepareStructuredContext } from "./memory-context.js";
 import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from "./memory-tools.js";
+import { createChatMemoryStore } from "./memory-chat-store.js";
+import { createMemoryProviderRegistry, createSpeechProviderRegistry, createVoiceProviderRegistry } from "./pet-providers.js";
+import { createWhisperStagger } from "./whisper-stagger.js";
+import { createDshSpeechProvider } from "./dsh-speech-provider.js";
+import { createHearService } from "./speech-hear.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
+import { actionInstruction, chatActionNames, extractChatAction } from "./chat-action.js";
 
 //#region src/host/balance/internal.ts
 /**
@@ -678,8 +684,9 @@ const TIMEOUT_MS = 6e4;
 function imageInstruction(pool) {
 	return "\n\n[配图] 回复结尾可选附一张表情包给用户看，从下列清单里挑最贴合当前语境的：\n" + memeCatalog(pool) + "\n挑中就在回复最后另起一行写 [图:名称]（名称原样照抄）；没有合适的就完全不要写这个标记。";
 }
-async function generateChat(ctx, system, history, userText, pool = [], preferred, images = [], sessionId = "dsh-pet-chat") {
+async function generateChat(ctx, system, history, userText, pool = [], preferred, images = [], sessionId = "dsh-pet-chat", actions = []) {
 	const imageList = Array.isArray(images) ? images.filter(Boolean) : images ? [images] : [];
+	const actionNames = Array.isArray(actions) ? actions.filter((name) => typeof name === "string" && name !== "") : [];
 	const candidates = modelCandidates(ctx, preferred);
 	if (candidates.length === 0) return {
 		ok: false,
@@ -698,7 +705,7 @@ async function generateChat(ctx, system, history, userText, pool = [], preferred
 		message: noTextReason(void 0)
 	};
 	for (const [i, sel] of candidates.entries()) {
-		const result = await generateWith(ctx, llm, sel, system, history, userText, pool, imageList, sessionId);
+		const result = await generateWith(ctx, llm, sel, system, history, userText, pool, imageList, sessionId, actionNames);
 		if (result.ok) return result;
 		last = result;
 		// 失败时落一行日志（纯文本），便于区分"配置模型失败"与"默认模型失败"
@@ -716,7 +723,7 @@ async function generateChat(ctx, system, history, userText, pool = [], preferred
 	return last;
 }
 /** 用**一个**确定的 provider/model 跑一次对话生成（候选链的一环；失败原样返回结构化原因，不吞） */
-async function generateWith(ctx, llm, sel, system, history, userText, pool, images = [], sessionId = "dsh-pet-chat") {
+async function generateWith(ctx, llm, sel, system, history, userText, pool, images = [], sessionId = "dsh-pet-chat", actions = []) {
 	const imageList = Array.isArray(images) ? images.filter(Boolean) : images ? [images] : [];
 	const historyMessages = history.map((m) => m.role === "user" ? createUserMessage({
 		content: [{
@@ -737,6 +744,8 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 	const deadline = AbortSignal.timeout(TIMEOUT_MS);
 	const supportsOff = await supportsReasoningOff(ctx, sel.provider, sel.model);
 	const wantImage = pool.length > 0;
+	const wantAction = actions.length > 0;
+	const instruction = (wantImage ? imageInstruction(pool) : "") + (wantAction ? actionInstruction(actions) : "");
 	const options = {
 		provider: sel.provider,
 		model: sel.model,
@@ -745,7 +754,7 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 			content: [
 				{
 					type: "text",
-					text: wantImage ? userText + imageInstruction(pool) : userText
+					text: instruction === "" ? userText : userText + instruction
 				},
 				...imageList.map((attachment) => ({ type: "image", attachment }))
 			],
@@ -773,18 +782,17 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 		reason: "generate-error",
 		message: noTextReason(assembler.finish)
 	};
-	if (!wantImage) return {
+	if (!wantImage && !wantAction) return {
 		ok: true,
 		text
 	};
-	const picked = extractChatImage(text, pool);
-	return picked.image ? {
+	const acted = wantAction ? extractChatAction(text, actions) : { text };
+	const picked = wantImage ? extractChatImage(acted.text, pool) : { text: acted.text };
+	return {
 		ok: true,
 		text: picked.text,
-		image: picked.image
-	} : {
-		ok: true,
-		text: picked.text
+		...(picked.image ? { image: picked.image } : {}),
+		...(acted.action ? { action: acted.action } : {})
 	};
 }
 
@@ -828,9 +836,9 @@ const ID_FORBIDDEN = /[\\/:\x00-\x1f]/;
 * **所有条目**的默认值；种类文件 `pet/<名>-config.json` 仍可在自己顶层覆盖（写了就用自己那份）。
 *
 * 判据：这几个是**用户级「成本 / 偏好 / 环境 / 节奏」参数**，不是「这个种类长什么样」——
-*   - `chatMemoryRounds`：带多少历史进上下文 = token 成本
-*   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
+ *   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
 *   - `whisperImageEnabled` / `chatImageEnabled`：要不要把表情包清单附进请求 = token 成本
+*   - `chatAnimationEnabled`：要不要把可表演动作清单附进对话请求 = token 成本
 *   - `chatImageLimit`：对话那张清单**最多几张**——同属 token 成本（清单每条消息都附）
 *   - `eventsRefreshSec`：多久调一次模型 / 拉一次余额 = 成本与节奏。注意它内部两个键的**消费端**
 *     不同：`.whisper` 按宠物所属条目读（种类可覆盖）；`.balance` 只读 main 条目
@@ -855,8 +863,8 @@ const GLOBAL_DEFAULT_KEYS = [
 	"confineToScreen",
 	"whisperImageEnabled",
 	"chatImageEnabled",
+	"chatAnimationEnabled",
 	"chatImageLimit",
-	"chatMemoryRounds",
 	"whisperModel",
 	"chatModel",
 	"eventsRefreshSec"
@@ -1013,10 +1021,6 @@ function workStatusTextsValid(value) {
 function topFieldValid(key, value) {
 	switch (key) {
 		case "whisperPrompt": return typeof value === "string" && value.length > 0;
-		case "chatMemoryRounds": {
-			const n = Number(value);
-			return Number.isFinite(n) && n >= 0;
-		}
 		case "chatImageLimit": {
 			const n = Number(value);
 			return Number.isFinite(n) && n >= 0;
@@ -1024,6 +1028,7 @@ function topFieldValid(key, value) {
 		case "notificationsEnabled": return typeof value === "boolean";
 		case "whisperImageEnabled": return typeof value === "boolean";
 		case "chatImageEnabled": return typeof value === "boolean";
+		case "chatAnimationEnabled": return typeof value === "boolean";
 		case "confineToScreen": return typeof value === "boolean";
 		case "animations": return animationsValid(value);
 		case "animationWeights": return weightsValid(value);
@@ -1269,6 +1274,8 @@ function saveUserConfig(raw, existing) {
 	if (wie !== void 0 && typeof wie !== "boolean") return null;
 	const cie = o.chatImageEnabled;
 	if (cie !== void 0 && typeof cie !== "boolean") return null;
+	const cae = o.chatAnimationEnabled;
+	if (cae !== void 0 && typeof cae !== "boolean") return null;
 	const cts = o.confineToScreen;
 	if (cts !== void 0 && typeof cts !== "boolean") return null;
 	const ph = o.physics;
@@ -1279,8 +1286,6 @@ function saveUserConfig(raw, existing) {
 	if (wm !== void 0 && !modelSelectionValid(wm)) return null;
 	const cm = o.chatModel;
 	if (cm !== void 0 && !modelSelectionValid(cm)) return null;
-	const cmr = o.chatMemoryRounds;
-	if (cmr !== void 0 && !topFieldValid("chatMemoryRounds", cmr)) return null;
 	const cil = o.chatImageLimit;
 	if (cil !== void 0 && !topFieldValid("chatImageLimit", cil)) return null;
 	const cleanModel = (v) => ({
@@ -1291,23 +1296,23 @@ function saveUserConfig(raw, existing) {
 	if (ne !== void 0) outConfig.notificationsEnabled = ne;
 	if (wie !== void 0) outConfig.whisperImageEnabled = wie;
 	if (cie !== void 0) outConfig.chatImageEnabled = cie;
+	if (cae !== void 0) outConfig.chatAnimationEnabled = cae;
 	if (cts !== void 0) outConfig.confineToScreen = cts;
 	if (ph !== void 0) outConfig.physics = ph;
 	if (fo !== void 0) outConfig.font = fo;
 	if (wm !== void 0) outConfig.whisperModel = cleanModel(wm);
 	if (cm !== void 0) outConfig.chatModel = cleanModel(cm);
-	if (cmr !== void 0) outConfig.chatMemoryRounds = Number(cmr);
 	if (cil !== void 0) outConfig.chatImageLimit = Number(cil);
 	const bodyOwned = new Set(["pets"]);
 	if (ne !== void 0) bodyOwned.add("notificationsEnabled");
 	if (wie !== void 0) bodyOwned.add("whisperImageEnabled");
 	if (cie !== void 0) bodyOwned.add("chatImageEnabled");
+	if (cae !== void 0) bodyOwned.add("chatAnimationEnabled");
 	if (cts !== void 0) bodyOwned.add("confineToScreen");
 	if (ph !== void 0) bodyOwned.add("physics");
 	if (fo !== void 0) bodyOwned.add("font");
 	if (wm !== void 0) bodyOwned.add("whisperModel");
 	if (cm !== void 0) bodyOwned.add("chatModel");
-	if (cmr !== void 0) bodyOwned.add("chatMemoryRounds");
 	if (cil !== void 0) bodyOwned.add("chatImageLimit");
 	if (existing && typeof existing === "object") for (const key of Object.keys(existing)) {
 		if (bodyOwned.has(key)) continue;
@@ -3850,10 +3855,82 @@ const reloadRuntimeConfig = () => {
 	};
 	const state = new PollStateStore();
 	const menuRegistry = new MenuRegistry();
-	ctx.provide("petApi7340", { balance: {
-		register: registerBalanceProvider,
-		list: listBalanceProviders
-	} });
+	const memoryProviders = createMemoryProviderRegistry();
+	const voiceProviders = createVoiceProviderRegistry();
+	const speechProviders = createSpeechProviderRegistry();
+	const getSpeechToText = () => {
+		try {
+			return typeof ctx.get === "function" ? ctx.get("speechToText", false) : ctx.speechToText;
+		} catch {
+			return void 0;
+		}
+	};
+	try {
+		speechProviders.register(createDshSpeechProvider({ getSpeechToText }));
+	} catch (error) {
+		console.warn("[dsh-pet] DSH speech provider 注册失败：" + String(error?.message ?? error));
+	}
+	const hearService = createHearService({
+		resolveProvider: (id) => speechProviders.resolve(id),
+		list: speechProviders.list,
+		defaultProviderId: "dsh"
+	});
+	ctx.provide("petApi7340", {
+		balance: {
+			register: registerBalanceProvider,
+			list: listBalanceProviders
+		},
+		voice: {
+			register: voiceProviders.register,
+			list: voiceProviders.list
+		},
+		speech: {
+			register: speechProviders.register,
+			list: speechProviders.list
+		},
+		memory: {
+			register: memoryProviders.register,
+			list: memoryProviders.list,
+			resolve: memoryProviders.resolve
+		}
+	});
+	// 本地 SenseVoice 是默认：DSH 的“自动”选择会在已登录 DeepSeek 时优先云端。
+	// 只在用户没有显式选择时设为本地；之后仍可在 DSH 语音输入设置里切到云端。
+	if (typeof ctx.inject === "function") {
+		ctx.inject(["speechToText"], (scope) => {
+			scope.effect(() => {
+				const speech = typeof scope.get === "function" ? scope.get("speechToText", false) : scope.speechToText;
+				if (!speech || typeof speech.snapshot !== "function" || typeof speech.configure !== "function") return;
+				const abort = new AbortController();
+				let stopped = false;
+				const ensureLocal = async (snapshot) => {
+					if (stopped || !snapshot || snapshot.selection?.mode !== "auto") return true;
+					const providers = Array.isArray(snapshot.providers) ? snapshot.providers : [];
+					if (!providers.some((item) => String(item?.id) === "sensevoice-local")) return false;
+					await speech.configure({ providerId: "sensevoice-local" });
+					return true;
+				};
+				void (async () => {
+					try {
+						if (await ensureLocal(speech.snapshot())) return;
+						if (typeof speech.follow === "function") {
+							for await (const snapshot of speech.follow(abort.signal)) {
+								if (await ensureLocal(snapshot)) return;
+							}
+						}
+					} catch (error) {
+						if (!abort.signal.aborted) {
+							console.warn("[dsh-pet] 设置本地语音识别默认失败：" + String(error?.message ?? error));
+						}
+					}
+				})();
+				return () => {
+					stopped = true;
+					abort.abort();
+				};
+			}, "dsh-pet: local speech default");
+		});
+	}
 	const playback = new PlaybackStore();
 	const workStatus = new WorkStatusStore();
 	/** 外部写入槽：固定会话 id，最后写入者生效；不做多写者仲裁/租约/会话管理 */
@@ -4777,15 +4854,15 @@ const stripVideoMarker = (generated) => {
     const cleaned = text.replace(VIDEO_STORYBOARD_MARKER_RE, "").replace(/\n{3,}/g, "\n\n").trim();
     return { ...generated, text: cleaned || "[视频分镜已生成，但模型没有给出文字回复]" };
 };
-const generateChatWithMemory = async ({ system, history, text, pool, images, found, memoryScopes = [], videos = [] }) => {
+const generateChatWithMemory = async ({ system, history, text, pool, images, found, memoryScopes = [], videos = [], actions = [] }) => {
     const model = configuredModel(found.conf, "chatModel");
     const timedText = text + chatTail(new Date(), emojiInstruction());
     let imageList = Array.isArray(images) ? [...images] : [];
     if ((!memoryBlockStore || !Array.isArray(memoryScopes) || memoryScopes.length === 0) && videos.length === 0) {
-        return generateChat(ctx, system, history, timedText, pool, model, imageList);
+        return generateChat(ctx, system, history, timedText, pool, model, imageList, void 0, actions);
     }
     let currentText = timedText;
-    let generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+    let generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
     if (!generated.ok) return generated;
     const videoMatch = String(generated.text ?? "").match(VIDEO_STORYBOARD_MARKER_RE);
     if (videoMatch) {
@@ -4819,7 +4896,7 @@ const generateChatWithMemory = async ({ system, history, text, pool, images, fou
             return { ok: true, text: "[视频解析失败，请稍后再试]" };
         }
         currentText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里。请直接看图回答；不要输出 [[video_storyboard: ...]] 标记，也不要再请求工具。";
-        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
         if (!generated.ok) return generated;
         generated = stripVideoMarker(generated);
     }
@@ -4866,7 +4943,7 @@ const generateChatWithMemory = async ({ system, history, text, pool, images, fou
             ? "\n如果还需要确认原文，现在可以再输出一次 [[decompress_old_memory: b<id>]] 或 [[read_diary: 日期]]；这是最后一次工具机会。"
             : "\n现在工具结果已经返回。请直接用自然语言回答用户当前问题；不要输出任何工具标记，也不要再请求工具。不要编造结果里没有的内容。";
         currentText += "\n\n【工具结果】\n" + results.join("\n\n") + hint;
-        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
         if (!generated.ok) return generated;
     }
     const finalText = String(generated.text ?? "");
@@ -5375,25 +5452,32 @@ const runScreenCapture = (scriptPath, shotPath) => new Promise((resolve, reject)
 });
 
 /**
- * 只截一张主屏，读取字节后交给 attachments 服务保存为图片附件。
- * 临时 jpg 在 finally 里删除；附件本身由 DSH 管理。
+ * 截一张主屏并返回原始 JPEG 字节；临时 jpg 在 finally 里删除。
+ * 供自动识屏（转成 DSH attachment）与聊天截屏按钮（返回 base64 交前端暂存）共用。
  */
-const captureScreenImage = async () => {
+const captureScreenBytes = async () => {
     await mkdir(userRoot, { recursive: true });
     const scriptPath = join(userRoot, "screen-capture.ps1");
-    const shotPath = join(userRoot, "screen-shot-" + process.pid + "-" + Date.now() + ".jpg");
+    const shotPath = join(userRoot, "screen-shot-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) + ".jpg");
     await writeFile(scriptPath, SCREEN_CAPTURE_SCRIPT, "utf8");
     try {
         await runScreenCapture(scriptPath, shotPath);
-        const bytes = await readFile(shotPath);
-        return await ctx.attachments.saveImage({
-            data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-            mediaType: "image/jpeg",
-            name: "screen.jpg"
-        });
+        return await readFile(shotPath);
     } finally {
         await unlink(shotPath).catch(() => {});
     }
+};
+/**
+ * 只截一张主屏，读取字节后交给 attachments 服务保存为图片附件。
+ * 临时 jpg 在 captureScreenBytes 的 finally 里删除；附件本身由 DSH 管理。
+ */
+const captureScreenImage = async () => {
+    const bytes = await captureScreenBytes();
+    return await ctx.attachments.saveImage({
+        data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        mediaType: "image/jpeg",
+        name: "screen.jpg"
+    });
 };
 
 /** Local intent gate; avoids a per-message model call for screen routing. */
@@ -5497,9 +5581,10 @@ const buildQqInput = async (packet) => {
 
 /**
  * 主人白名单私聊与桌面聊天共用 memory.json。
- * 用 dsh-pet 现有的 withMemoryLock 串行，避免和桌面 /chat 并发写坏。
+ * 记忆的读取快照与写回各占一次短锁；模型生成不在锁内，删除/清空可随时插入，
+ * 生成结束写回时用删除代数判断本轮是否已被删除/清空。
  */
-const chatWithPetShared = async (petId, text, images = [], imagePaths = [], videos = []) => withMemoryLock(async () => {
+const chatWithPetShared = async (petId, text, images = [], imagePaths = [], videos = []) => {
     const cfg = readAllConfig(configPaths);
     const found = findPetInstance(cfg, petId);
     if (!found) throw new Error("没有这只桌宠：" + petId);
@@ -5524,35 +5609,50 @@ const chatWithPetShared = async (petId, text, images = [], imagePaths = [], vide
         imageList = [...imageList, prepared.attachment];
         chatText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里；请直接看图回答，不要输出 [[video_storyboard: ...]] 标记。";
     }
-    const mem = await readMemory();
-    const bucket = mem[found.entry] ?? (mem[found.entry] = {});
-    const entry = bucket[petId] ?? (bucket[petId] = { messages: [] });
-    if (!Array.isArray(entry.messages)) entry.messages = [];
-    const chatContext = await buildChatContext({
-        system,
-        history: entry.messages,
-        currentText: chatText,
-        images: imageList,
-        found,
-        petId,
-        scope: "owner-private",
-        memoryScopes: ["owner"]
+    const snapshot = await withMemoryLock(async () => {
+        const mem = await readMemory();
+        const bucket = mem[found.entry];
+        const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
+        const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
+        const chatContext = await buildChatContext({
+            system,
+            history,
+            currentText: chatText,
+            images: imageList,
+            found,
+            petId,
+            scope: "owner-private",
+            memoryScopes: ["owner"]
+        });
+        return { chatContext };
     });
+    const chatContext = snapshot.chatContext;
     const generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool: [], images: imageList, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
     if (!generated.ok) throw new Error(generated.message ?? generated.reason);
     const final = finalizeEmojiReply(generated.text, text);
     const now = Date.now();
-    entry.messages.push({
+    const userMessage = {
         role: "user",
         content: withMessageTime(text, now),
         ts: now,
         source,
         ...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
+    };
+    const assistantMessage = {
+        role: "assistant",
+        content: final.text,
+        ts: now,
+        source,
+        ...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
+        ...(typeof generated.action === "string" && generated.action ? { action: generated.action } : {})
+    };
+    await memoryData.commitTurn({
+        entry: found.entry,
+        petId,
+        messages: [userMessage, assistantMessage]
     });
-    entry.messages.push({ role: "assistant", content: final.text, ts: now, source });
-    await writeMemory(mem);
     return { text: final.text, emoji: final.emoji, voice: final.voice };
-});
+};
 
 /** 用 DSH 传来的 QQ history 生成回复；不写 dsh-pet 的 memory.json，不弹桌面气泡。 */
 const chatWithPetQQ = async (petId, text, history, images = [], scopeInfo = {}, videos = []) => {
@@ -5786,6 +5886,12 @@ ctx.effect(() => {
 		chatQueue = run.then(() => void 0, () => void 0);
 		return run;
 	};
+	/** 对话记忆写回数据层：本地对话和 QQ 主人私聊共用同一个串行写回入口。 */
+	const memoryData = createChatMemoryStore({
+		readMemory,
+		writeMemory,
+		withLock: withMemoryLock
+	});
 	/** 某宠物的最终人设 system：**实例级** `pets[].whisperPrompt` 优先，没写回落到所属条目
 	*  （写在该条目 `pets` 里的实例 → 那个条目；主配置的实例 → `main`）的 whisperPrompt（合并器已填默认）。
 	*  拼装本身在 ./persona（纯函数、有单测）：人设正文 + 一句名字声明（name，缺失已按 id）+ 一行时间背景
@@ -5805,12 +5911,6 @@ ctx.effect(() => {
 		const name = String(found.pet.name ?? "");
 		const nameLine = name ? "你的名字是“" + name + "”。" : "";
 		return [petPersona(found.conf, found.pet), nameLine].filter((line) => line !== "").join("\n");
-	};
-	/** 对话记忆轮数（1 轮 = 1 问 1 答）：该宠物**所属条目**的 chatMemoryRounds（合并器已填默认非负数字）。
-	*  同样收**已解析的条目配置**：两个调用方都已经拿到 `findPetInstance` 的结果。 */
-	const memoryRounds = (conf) => {
-		const v = Number(conf.chatMemoryRounds);
-		return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 5;
 	};
 	/** 生成/返回某宠物的一句碎碎念（周期 GET 与菜单手动触发共用的同一逻辑）：
 	*  每只宠物独立生成（人设 = 它自己的 whisperPrompt，没写回落到所属条目）。生成成功就写进 S 的 pets.<id>.say——
@@ -5847,10 +5947,11 @@ ctx.effect(() => {
 		};
 	};
 	/** 与某只宠物对话：截取最近记忆 → 生成回复 → 写入记忆 → 把回复写进 S 的 pets.<id>.say。
-	*  供 POST /chat（动作端点）与 /chat 命令共用同一条路径（锁内读写，防两端交错写盘）。
+	*  供 POST /chat（动作端点）与 /chat 命令共用同一条路径。记忆快照和写回各占一次短锁，
+	*  模型生成不在锁内；删除/清空/重置通过删除代数让生成中的本轮放弃写回。
 	*  配图（chatImageEnabled 开启时）：把表情包清单交给模型按语境选一张，命中池内才随回复写回。
 	*  成功**带回回复文本**（与同时写进叶子的那份完全相同）——调用方拿到就不必再拉一拍 /state。 */
-	const chatWithPet = async (petId, text, options = {}) => withMemoryLock(async () => {
+	const chatWithPet = async (petId, text, options = {}) => {
 		const cfg = readAllConfig(configPaths);
 		const found = findPetInstance(cfg, petId);
 		if (!found) return {
@@ -5897,19 +5998,25 @@ ctx.effect(() => {
 			chatText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里；请直接看图回答，不要输出 [[video_storyboard: ...]] 标记。";
 		}
 		const pool = found.conf.chatImageEnabled === true ? limitPool(readMemePool(found.conf.memes, memeDirsFor(found.entry)), Number(found.conf.chatImageLimit)) : [];
-		const mem = await readMemory();
-		const bucket = mem[found.entry] ?? (mem[found.entry] = {});
-		const entry = bucket[petId] ?? (bucket[petId] = { messages: [] });
-		const chatContext = await buildChatContext({
-			system,
-			history: entry.messages,
-			currentText: chatText,
-			images: localImages,
-			found,
-			petId,
-			scope: "local",
-			memoryScopes: ["owner"]
+		const chatActionList = found.conf.chatAnimationEnabled === true ? chatActionNames(found.conf.animations) : [];
+		const snapshot = await withMemoryLock(async () => {
+			const mem = await readMemory();
+			const bucket = mem[found.entry];
+			const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
+			const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
+			const chatContext = await buildChatContext({
+				system,
+				history,
+				currentText: chatText,
+				images: localImages,
+				found,
+				petId,
+				scope: "local",
+				memoryScopes: ["owner"]
+			});
+			return { chatContext };
 		});
+		const chatContext = snapshot.chatContext;
 		let generated;
 		const wantsScreen = needsScreenCapture(userText);
 		if (wantsScreen) {
@@ -5921,34 +6028,53 @@ ctx.effect(() => {
 				console.warn("[dsh-pet] 截屏失败：" + (error?.message ?? error));
 			}
 			if (screenImage) {
-				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【主人当前屏幕的截图已附在用户消息里，请直接看图回答；不要提截图、附件、OCR 或 AI。】", pool, images: [...localImages, screenImage], found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【主人当前屏幕的截图已附在用户消息里，请直接看图回答；不要提截图、附件、OCR 或 AI。】", pool, images: [...localImages, screenImage], found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 			} else {
-				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【本来想看一眼屏幕，但截屏失败了；请自然回答，不要提截图或失败。】", pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【本来想看一眼屏幕，但截屏失败了；请自然回答，不要提截图或失败。】", pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 			}
 		} else {
-			generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+			generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 		}
 		if (!generated.ok) return generated;
 		const final = finalizeEmojiReply(generated.text, userText);
+		const action = typeof generated.action === "string" && generated.action ? generated.action : "";
 		const now = Date.now();
-		entry.messages.push({
+		const userMessage = {
 			role: "user",
 			content: withMessageTime(userText, now),
 			ts: now,
 			source,
 			...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
-		});
+		};
 		// 助手回复不存时间戳（避免模型模仿出 "[MM-DD HH:MM:SS]" 前缀，见 5326 处说明）
-		entry.messages.push({
+		const assistantMessage = {
 			role: "assistant",
 			content: final.text,
 			ts: now,
-			source
+			source,
+			...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
+			...(action ? { action } : {})
+		};
+		await memoryData.commitTurn({
+			entry: found.entry,
+			petId,
+			messages: [userMessage, assistantMessage]
 		});
-		await writeMemory(mem);
 		void maybeRecordPrecious(petId, userText, final.text).catch((error) => console.warn("[dsh-pet] 珍贵对话记录失败：" + (error?.message ?? error)));
+		if (action) {
+			const record = playback.create(petId, action);
+			state.writePet(petId, "anim", {
+				name: action,
+				playbackId: record.playbackId
+			});
+		}
 		const pic = final.emoji ? { url: final.emoji.url } : generated.image ? { image: generated.image } : {};
-		state.writePet(petId, "say", { text: final.text, ...pic, voice: final.voice === true });
+		state.writePet(petId, "say", {
+			text: final.text,
+			...pic,
+			voice: final.voice === true,
+			...(action ? { anim: false } : {})
+		});
 		return {
 			ok: true,
 			text: final.text,
@@ -5957,7 +6083,7 @@ ctx.effect(() => {
 			...(generated.image && !final.emoji ? { image: generated.image } : {}),
 			...(pictureMetas.length > 0 ? { images: pictureMetas } : {})
 		};
-	});
+	};
 	/**
 	* 当前生效宠物列表 = readAllConfig 成品拍平（main + 文件宠物全部条目；合并器已保证 id 唯一、
 	* 字段填满），命令与桌面模式都从这里取。
@@ -6252,6 +6378,50 @@ ctx.effect(() => {
 	*  管道侧不传——桌面渲染端不查 /playback；HTTP 侧由注册处按 res 的 close 触发。 */
 	const handlePetRoute = async (rawUrl, method, body, signal) => {
 		const url = new URL(rawUrl, "http://localhost");
+		if (url.pathname === ROUTE_PREFIX + "/chat-image") {
+			if (method !== "GET") return { kind: "json", status: 405, obj: { error: "method not allowed" } };
+			const file = String(url.searchParams.get("file") ?? "");
+			if (!MEDIA_ID_RE.test(file) || file.includes("..") || file.includes("/") || file.includes("\\")) {
+				return { kind: "json", status: 400, obj: { ok: false, error: "invalid picture file" } };
+			}
+			const target = join(PICTURE_DIR, file);
+			if (!existsSync(target)) return { kind: "json", status: 404, obj: { ok: false, error: "picture not found" } };
+			const lower = file.toLowerCase();
+			return {
+				kind: "file",
+				status: 200,
+				file: target,
+				contentType: lower.endsWith(".webp") ? "image/webp" : lower.endsWith(".png") ? "image/png" : "image/jpeg"
+			};
+		}
+		if (url.pathname === ROUTE_PREFIX + "/screen-shot") {
+			if (method !== "POST") return { kind: "json", status: 405, obj: { error: "method not allowed" } };
+			try {
+				const bytes = await captureScreenBytes();
+				return {
+					kind: "json",
+					status: 200,
+					obj: {
+						ok: true,
+						image: {
+							name: "screen.jpg",
+							mime: "image/jpeg",
+							data: bytes.toString("base64")
+						}
+					}
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: {
+						ok: false,
+						reason: "capture-error",
+						message: String(error?.message ?? error)
+					}
+				};
+			}
+		}
 		if (url.pathname === ROUTE_PREFIX + "/media")
 			return await handleMediaRequest(url);
 		const rest = decodeURIComponent(url.pathname.slice(ROUTE_PREFIX.length + 1));
@@ -6332,7 +6502,7 @@ ctx.effect(() => {
 				if (!clean) return {
 					kind: "json",
 					status: 400,
-					obj: { error: "invalid pet config: expected { pets:[{name?,id,size,balanceEnabled,display,position:{corner,marginX,marginY}}] }（display 为 web/desktop/both/none 之一；可选顶层 notificationsEnabled / whisperImageEnabled / chatImageEnabled 布尔；可选宠物布尔 whisperEnabled / workStatusEnabled / fixedEnabled）" }
+					obj: { error: "invalid pet config: expected { pets:[{name?,id,size,balanceEnabled,display,position:{corner,marginX,marginY}}] }（display 为 web/desktop/both/none 之一；可选顶层 notificationsEnabled / whisperImageEnabled / chatImageEnabled / chatAnimationEnabled 布尔；可选宠物布尔 whisperEnabled / workStatusEnabled / fixedEnabled）" }
 				};
 				if (url.searchParams.get("force") !== "1" && userConfigUnparsable(configPaths)) return {
 					kind: "json",
@@ -7531,6 +7701,148 @@ if (rest === "diary") {
 				obj: { ok: true, pet: who.petId, entry: who.entry, length: system.length, system }
 			};
 		}
+		if (rest === "memory/providers") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...memoryProviders.list() }
+			};
+		}
+		if (rest === "voice/voices") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...voiceProviders.list() }
+			};
+		}
+		if (rest === "voice/hear-providers") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			return {
+				kind: "json",
+				status: 200,
+				obj: { ok: true, ...speechProviders.list() }
+			};
+		}
+		if (rest === "voice/asr-status") {
+			if (method !== "GET") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			try {
+				const speech = getSpeechToText();
+				if (!speech || typeof speech.snapshot !== "function") return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, available: false, reason: "speech-service-missing" }
+				};
+				const snapshot = speech.snapshot() ?? {};
+				const providers = Array.isArray(snapshot.providers) ? snapshot.providers.map((provider) => {
+					const preparation = provider?.preparation ?? {};
+					return {
+						id: String(provider?.id ?? ""),
+						name: String(provider?.name ?? ""),
+						location: String(provider?.location ?? ""),
+						phase: String(preparation.phase ?? "unknown"),
+						...preparation.reason ? { reason: String(preparation.reason) } : {},
+						...Number.isFinite(preparation.completedBytes) ? { completedBytes: preparation.completedBytes } : {},
+						...Number.isFinite(preparation.totalBytes) ? { totalBytes: preparation.totalBytes } : {},
+						...preparation.message ? { message: String(preparation.message) } : {}
+					};
+				}) : [];
+				const selection = snapshot.selection && typeof snapshot.selection === "object" ? {
+					mode: snapshot.selection.mode === "explicit" ? "explicit" : "auto",
+					providerId: String(snapshot.selection.providerId ?? ""),
+					language: String(snapshot.selection.language ?? "")
+				} : null;
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: true, available: true, speechProvider: "dsh", selection, providers }
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 200,
+					obj: { ok: false, reason: "generate-error", message: error instanceof Error ? error.message : String(error) }
+				};
+			}
+		}
+		if (rest === "voice/hear") {
+			if (method !== "POST") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			let parsed;
+			try {
+				parsed = JSON.parse(body ?? "null");
+			} catch {
+				return {
+					kind: "json",
+					status: 400,
+					obj: { ok: false, reason: "bad-request", message: "invalid JSON body" }
+				};
+			}
+			const result = await hearService.hear(parsed, signal);
+			return {
+				kind: "json",
+				status: 200,
+				obj: result
+			};
+		}
+		if (rest === "voice/speak") {
+			if (method !== "POST") return {
+				kind: "json",
+				status: 405,
+				obj: { error: "method not allowed" }
+			};
+			let parsed;
+			try {
+				parsed = JSON.parse(body ?? "null") ?? {};
+			} catch {
+				return {
+					kind: "json",
+					status: 400,
+					obj: { error: "invalid JSON body" }
+				};
+			}
+			const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+			if (!text) return {
+				kind: "json",
+				status: 400,
+				obj: { error: "empty text" }
+			};
+			try {
+				const out = await synthesizeGsv({ ...parsed, text });
+				if (!out?.file) throw new Error("语音音频文件缺失");
+				return {
+					kind: "file",
+					file: out.file,
+					contentType: "audio/wav"
+				};
+			} catch (error) {
+				return {
+					kind: "json",
+					status: 502,
+					obj: { error: String(error?.message ?? error) }
+				};
+			}
+		}
 		if (rest === "chat") {
 			if (method !== "GET" && method !== "POST") return {
 				kind: "json",
@@ -7548,7 +7860,7 @@ if (rest === "diary") {
 						obj: {
 							ok: false,
 							reason: "bad-request",
-							message: "rounds 必须是 0–200 的整数（不传则用配置）"
+							message: "rounds 必须是 0–200 的整数（不传则返回全部）"
 						}
 					};
 					roundsOverride = n;
@@ -7562,15 +7874,14 @@ if (rest === "diary") {
 					const mem = await readMemory();
 					const bucket = mem[who.entry] ?? {};
 					const list = (bucket[petId$1]?.messages ?? []).slice();
-					const rounds = roundsOverride ?? memoryRounds(who.conf);
-					const messages = sliceMemoryRounds(list, rounds);
+					const messages = roundsOverride === null ? list : sliceMemoryRounds(list, roundsOverride);
 					return {
 						kind: "json",
 						status: 200,
 						obj: {
 							ok: true,
 							messages,
-							rounds
+							rounds: roundsOverride
 						}
 					};
 				}
@@ -7838,12 +8149,78 @@ if (rest === "diary") {
 			const oldest = ttsFiles.keys().next().value;
 			ttsFiles.delete(oldest);
 		}
-		return { url: TTS_AUDIO_PREFIX + "/" + id };
+		return { url: TTS_AUDIO_PREFIX + "/" + id, file };
+	};
+	try {
+		voiceProviders.register({
+			id: "gptsovits",
+			name: "GPT-SoVITS",
+			voices: [{ id: "gsv", name: "絮", tag: "本地自训" }],
+			format: "wav",
+			timeoutMs: 120000,
+			async synthesize(input) {
+				if (input?.voice !== undefined && String(input.voice) !== "gsv") {
+					throw new Error("GPT-SoVITS 只支持音色 gsv");
+				}
+				const output = await synthesizeGsv({ text: String(input?.text ?? ""), custom: readGsvSettings() });
+				const audioId = String(output?.url ?? "").slice(TTS_AUDIO_PREFIX.length + 1);
+				const hit = ttsFiles.get(audioId);
+				if (!hit?.file) throw new Error("GPT-SoVITS 合成缓存缺失");
+				return new Uint8Array(await readFile(hit.file));
+			}
+		});
+	} catch (error) {
+		console.warn("[xilian] GPT-SoVITS voice provider 注册失败：" + String(error?.message ?? error));
+	}
+	/**
+	 * DSH 0.3.0 起 WebServer 路由默认要求认证（required）。本插件原有的本机调用方
+	 * （QQ 宿主、本地管理/冒烟脚本、桌面 Helper）不带 Cookie；这里只对 loopback Host
+	 * 保持升级前的匿名行为，远程访问仍需认证，带跨站 Origin 的浏览器请求也不放行。
+	 */
+	const localHttpAuth = (request) => {
+		try {
+			const headers = request?.headers;
+			const read = (name) => {
+				if (!headers) return "";
+				if (typeof headers.get === "function") return headers.get(name) ?? "";
+				return headers[name] ?? headers[name.toLowerCase()] ?? headers[name.toUpperCase()] ?? "";
+			};
+			const first = (value) => Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "");
+			const host = first(read("host")).trim();
+			if (!host) return "required";
+			let hostname = host.toLowerCase();
+			if (hostname.startsWith("[")) {
+				const end = hostname.indexOf("]");
+				if (end < 0) return "required";
+				hostname = hostname.slice(1, end);
+			} else {
+				hostname = hostname.split(":")[0];
+			}
+			const loopback = hostname === "localhost" || hostname === "::1" ||
+				hostname === "0:0:0:0:0:0:0:1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+			if (!loopback) return "required";
+			const originRaw = first(read("origin")).trim();
+			if (originRaw && originRaw !== "null") {
+				let originHost = "";
+				try {
+					originHost = new URL(originRaw).hostname.toLowerCase();
+				} catch {
+					return "required";
+				}
+				const originLoopback = originHost === "localhost" || originHost === "::1" ||
+					/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(originHost);
+				if (!originLoopback) return "required";
+			}
+			return "anonymous";
+		} catch {
+			return "required";
+		}
 	};
 	const registerTtsRoutes = () => {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/speak",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { error: "method not allowed" });
@@ -7873,6 +8250,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: TTS_AUDIO_PREFIX,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			const id = decodeURIComponent(String(req.url ?? "").split("?")[0]).slice(TTS_AUDIO_PREFIX.length + 1);
 			const hit = ttsFiles.get(id);
@@ -8005,6 +8383,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-status",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			gsvState.listening = await probeTcp(numOr(readGsvLauncher().port, 9880));
 			sendJson(res, 200, { ...gsvState, settings: readGsvLauncher(), launcherLog: GSV_LAUNCH_LOG });
@@ -8166,6 +8545,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-stop",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { ok: false, error: "use POST" });
@@ -8182,6 +8562,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-tts-api/gsv-start",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "POST") {
 				sendJson(res, 405, { ok: false, error: "use POST" });
@@ -8384,6 +8765,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: "/dsh-pet-memory",
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			if (req.method !== "GET" && req.method !== "HEAD") {
 				sendJson(res, 405, { ok: false, error: "method-not-allowed" });
@@ -8424,6 +8806,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: DIARY_ROUTE,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			try {
 				const url = new URL(req.url ?? "/", "http://localhost");
@@ -8459,6 +8842,7 @@ if (rest === "diary") {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: ROUTE_PREFIX,
+		auth: localHttpAuth,
 		handler: async (req, res) => {
 			const abort = new AbortController();
 			const onClose = () => abort.abort();
@@ -8583,6 +8967,11 @@ if (rest === "diary") {
 	ctx.effect(() => {
 		let disposed$1 = false;
 		let timer = null;
+		/** 多只宠物同拍到点时依次开口；前一只发布完成后再隔 10 秒发下一只。 */
+		const stagger = createWhisperStagger({
+			publish: (petId) => publishWhisper(petId),
+			staggerMs: 10000
+		});
 		function arm(sec) {
 			if (disposed$1) return;
 			timer = setTimeout(() => void tick(), Math.max(1e3, sec * 1e3));
@@ -8629,7 +9018,7 @@ if (rest === "diary") {
 					if (now - (lastWhisperAt.get(petId) ?? 0) < sec * 1e3) continue;
 					if (lock.locked(petId)) continue;
 					lastWhisperAt.set(petId, now);
-					publishWhisper(petId).catch(() => {});
+					stagger.enqueue(petId);
 				}
 				if (Number.isFinite(min)) next = min;
 			} catch {
@@ -8641,6 +9030,7 @@ if (rest === "diary") {
 		return () => {
 			disposed$1 = true;
 			if (timer !== null) clearTimeout(timer);
+			stagger.dispose();
 		};
 	}, "dsh-pet: whisper poll");
 // [xu-pink-diary patch] append a 23:59 daily summary.

@@ -45,7 +45,7 @@ try {
   );
   process.exit(3);
 }
-const { app, BrowserWindow, ipcMain, screen, shell, protocol, Tray, Menu, nativeImage } = electronApi;
+const { app, BrowserWindow, ipcMain, screen, shell, protocol, Tray, Menu, nativeImage, session } = electronApi;
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { readFileSync, writeFileSync } = require('node:fs');
@@ -80,6 +80,26 @@ const { buildDeskGeometry } = require('./desktop-geometry.js');
 
 // 允许无用户手势直接播放（余额动画等）
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+/** 只对 helper 自己的 file 页面放行麦克风采集；其他权限保持 Electron 默认。 */
+function installHelperMicrophonePermissions(browserSession) {
+  const isHelperPage = (url) => {
+    try { return new URL(String(url)).protocol === 'file:'; } catch { return false; }
+  };
+  browserSession.setPermissionCheckHandler((contents, permission, origin, details) => {
+    if (permission !== 'media') return true;
+    const audioOnly = details?.mediaType === undefined || details.mediaType === 'audio';
+    const mainFrame = details?.isMainFrame === undefined || details.isMainFrame === true;
+    return Boolean(contents && isHelperPage(contents.getURL()) && audioOnly && mainFrame);
+  });
+  browserSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    if (permission !== 'media') { callback(true); return; }
+    const mediaTypes = Array.isArray(details?.mediaTypes) ? details.mediaTypes : ['audio'];
+    const audioOnly = mediaTypes.length === 1 && mediaTypes[0] === 'audio';
+    const mainFrame = details?.isMainFrame === undefined || details.isMainFrame === true;
+    callback(Boolean(contents && isHelperPage(contents.getURL()) && audioOnly && mainFrame));
+  });
+}
 
 // 显式定名：Helper 是被 `electron.exe <main.js>` 直接拉起的，Electron 取不到 app 名会回落成
 // "Electron"，userData 便落到 %APPDATA%\Electron —— 那是所有这么跑的 Electron 脚本的公共目录，
@@ -601,13 +621,14 @@ function bridgeRequest(method, url, body) {
     const id = ++bridgeSeq;
     bridgePending.set(id, { resolve, reject });
     process.stdout.write(BRIDGE_PREFIX + JSON.stringify({ id, method, url, body, cb: bridgeCallbackUrl }) + '\n');
-    // 宿主若长期不应答（进程退出/宿主动作挂起）不无限挂起：45s 兜底（LLM 生成最长 30-60s）
+    // 宿主若长期不应答（进程退出/宿主动作挂起）不无限挂起：普通请求 45s，语音识别/合成 300s。
+    const timeoutMs = /^\/dsh-pet-7340\/voice\//.test(String(url)) ? 300000 : 45000;
     setTimeout(() => {
       const p = bridgePending.get(id);
       if (!p) return;
       bridgePending.delete(id);
       p.reject(new Error('bridge request timeout'));
-    }, 45000).unref?.();
+    }, timeoutMs).unref?.();
   });
 }
 
@@ -790,6 +811,7 @@ app.whenReady().then(() => {
     setTimeout(() => app.exit(0), 0);
     return;
   }
+  installHelperMicrophonePermissions(session.defaultSession);
   console.error(
     '[dsh-pet-desktop-helper] displays: ' +
       JSON.stringify(deskGeometry()) +

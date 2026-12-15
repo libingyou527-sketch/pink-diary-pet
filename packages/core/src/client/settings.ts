@@ -337,10 +337,10 @@ export const zh = {
   modelFieldHint: '选「跟随当前对话」= 用当前对话的模型；指定了但调用失败会自动回落到当前对话的模型重试一次。',
   invalidModel: '请检查模型设置：服务商与模型要么都选，要么都留空（跟随当前对话）。',
   modelCatalogFailed: '模型列表加载失败（刷新页面可重试）；当前配置值仍会原样保留。',
-  chatMemory: '对话历史条数',
+  chatMemory: '历史查看条数',
   chatMemoryHint:
-    '每次对话请求携带的最近历史轮数（1 轮 = 1 问 1 答；0 = 不带历史，每句都是全新对话）。对话记忆本身全存不删，此值只决定截多少进上下文——越大越记得住，也越费 token。全局默认，所有宠物共用（pet pack 可在自己种类文件里单独覆盖）。',
-  invalidChatMemory: '请检查对话历史条数：需为 ≥ 0 的数字。',
+    '只影响历史查看/侧栏显示接口（GET /chat）返回最近多少轮：1 轮 = 1 问 1 答，0 = 历史查看不返回数据。对话记忆仍全存不删；此值不影响模型上下文，也不影响上下文压缩/结构化记忆。全局默认，所有宠物共用（pet pack 可在自己种类文件里单独覆盖）。',
+  invalidChatMemory: '请检查历史查看条数：需为 ≥ 0 的数字。',
   chatImageLimit: '对话配图张数上限',
   chatImageLimitHint:
     '对话时发给模型的表情包清单最多几张（「前 N 张」= 配置里写在前面的那 N 条，想让哪几张优先被发出去就把顺序往前挪）。整张清单是每条消息都要附的，token 随张数线性增长——张数一多就是纯烧钱，限制成前 N 张，模型只从这几张里挑。0 = 不限制（全部发）。内置默认 10。全局默认，所有宠物共用（pet pack 可在自己种类文件里覆盖）。只影响对话选图：碎碎念只带抽中的那一张。',
@@ -525,10 +525,10 @@ export const en = {
     'Check the model settings: pick both a provider and a model, or leave both empty (follow the current conversation).',
   modelCatalogFailed:
     'Failed to load the model list (refresh the page to retry); your current values are kept as they are.',
-  chatMemory: 'Chat history rounds',
+  chatMemory: 'History view rounds',
   chatMemoryHint:
-    'How many recent rounds each chat request carries (1 round = 1 question + 1 answer; 0 = no history, every message starts fresh). The memory itself keeps everything — this only decides how much goes into the context: higher remembers more and costs more tokens. Global default, shared by every pet (a pet pack may override it in its own kind file).',
-  invalidChatMemory: 'Check the chat history rounds: it must be a number ≥ 0.',
+    'Only controls how many recent rounds are returned for history viewing/sidebar display (GET /chat) (1 round = 1 question + 1 answer; 0 = no history-view data). Chat memory is still kept in full; this does not affect the model context or context compression/structured memory. Global default, shared by every pet (a pet pack may override it in its own kind file).',
+  invalidChatMemory: 'Check the history view rounds: it must be a number ≥ 0.',
   chatImageLimit: 'Chat image limit',
   chatImageLimitHint:
     'How many memes at most are listed to the model during chat ("first N" = the first N you wrote in the config, so move the ones you want sent to the front). That whole list is attached to every message and tokens grow linearly with the count, so a long list is pure burn; capping it to the first N makes the model pick only among those. 0 = no limit (send everything). Built-in default 10. Global default, shared by every pet (a pet pack may override it in its own kind file). Chat only — a whisper carries just the one meme it drew.',
@@ -1031,7 +1031,7 @@ export function makePetConfigSection(rt: {
     // 与四个全局开关同一套语义：只改本地状态，随「保存」整包写入（不做即时写入）。
     const [whisperModel, setWhisperModel] = useState<ModelSelection>({ provider: '', model: '' });
     const [chatModel, setChatModel] = useState<ModelSelection>({ provider: '', model: '' });
-    // 对话历史条数（全局默认：每次对话请求带多少历史进上下文，写用户级配置的 chatMemoryRounds）。
+    // 历史查看条数（全局默认：只影响历史查看/GET /chat 返回的最近轮数，写用户级配置的 chatMemoryRounds）。
     // 与两个模型 / 四个开关同一套语义：只改本地状态，随「保存」整包写入（不做即时写入）。
     // 初值 5 = 内置默认（assets/config.jsonc）；下面的加载效应会用成品 main.chatMemoryRounds 覆盖。
     const [chatMemory, setChatMemory] = useState(5);
@@ -1078,7 +1078,7 @@ export function makePetConfigSection(rt: {
       if (cm && typeof cm.provider === 'string' && typeof cm.model === 'string') {
         setChatModel({ provider: cm.provider, model: cm.model });
       }
-      // 对话历史条数：成品同样已填满（内置默认 5 ← 用户层），合法就原样上屏
+      // 历史查看条数：成品同样已填满（内置默认 5 ← 用户层），合法就原样上屏
       const cmr = Number(m.chatMemoryRounds);
       if (Number.isFinite(cmr) && cmr >= 0) setChatMemory(cmr);
       // 对话配图张数上限：同上（内置默认 0 = 不限制）
@@ -1214,7 +1214,7 @@ export function makePetConfigSection(rt: {
         setMsg({ kind: 'err', text: t('invalidModel') });
         return false;
       }
-      // 对话历史条数：与宿主 topFieldValid 同一套规则（有限且 ≥ 0）
+      // 历史查看条数：与宿主 topFieldValid 同一套规则（有限且 ≥ 0）
       if (!Number.isFinite(chatMemory) || chatMemory < 0) {
         setMsg({ kind: 'err', text: t('invalidChatMemory') });
         return false;
@@ -1261,7 +1261,7 @@ export function makePetConfigSection(rt: {
           // 两者都空 = 跟随当前对话的模型
           whisperModel: whisperModel,
           chatModel: chatModel,
-          // 对话历史条数（全局默认白名单字段）：宿主用 topFieldValid 校验（有限且 ≥ 0）
+          // 历史查看条数（全局默认白名单字段）：宿主用 topFieldValid 校验（有限且 ≥ 0）
           chatMemoryRounds: chatMemory,
           // 对话配图张数上限（同上；0 = 不限制）
           chatImageLimit: chatImageLimit,
@@ -1756,8 +1756,8 @@ export function makePetConfigSection(rt: {
 
         // AI 模型与对话上下文卡（需求 5）：碎碎念 / 对话各自的服务商 + 模型，条目级——与四个开关
         // 同一套语义，只改本地状态、随「保存」整包写入。host 侧生成时优先用它，失败自动回落。
-        // 第二行是对话历史条数（全局默认）：与两个模型同属「对话的上下文 / token 成本」，
-        // 所以同卡而不是塞进「全局开关」（那里是布尔开关）。
+        // 第二行是历史查看条数（全局默认）：只影响历史查看/侧栏显示，不影响模型上下文；
+        // 与两个模型同卡只是设置分组（「全局开关」那里是布尔开关）。
         h('div', {
           className: 'dsh-pet-cfg__card',
           children: [
