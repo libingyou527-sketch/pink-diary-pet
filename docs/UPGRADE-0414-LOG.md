@@ -72,7 +72,7 @@ git：
 |---|---|---|---|---|
 | 迭代一 · 记忆数据层 | 完成 | `c9c7ef9` | `iter1-memory-20261214` | 单测 16/16 + 重启冒烟通过；见下方“迭代一” |
 | 迭代二 · 接口骨架 | 完成 | `e9f23c4` | `iter2-providers-20261214` | 单测 20/20 + 重启冒烟通过；见下方“迭代二” |
-| 迭代三 · 语音增强 + 侧栏面板 | 进行中 · 3.1/3.2/3.3 完成 | `109f3b1` | `iter3c-sidebar-20261215` | 3.3 用户截图确认右侧栏面板正常显示；动作联动待做 |
+| 迭代三 · 语音增强 + 侧栏面板 + 动作联动 | 进行中 · 3.1/3.2/3.3 完成；3.4 已实现待复验 | `c730c8f` | `iter3c-sidebar-20261215`（3.4 待补） | 3.4 动作联动默认关闭、仅本地对话；待重启做真实模型冒烟 |
 | 迭代四 · 待办/笔记/睡眠/天气/物理/通知 | 未开始 | — | — | |
 | 迭代五 · 文案/必要 bugfix/回归/文档 | 未开始 | — | — | |
 
@@ -203,7 +203,7 @@ git：
 
 - ASR/按住说话：用户已选择 **本地 SenseVoice 默认，云识别仅可选且默认关闭**；下一子模块接入
   DSH 语音输入/`speechToText` 适配与按住说话 UI，并避免默认启用云识别。
-- 侧栏对话面板、回复动作联动尚未开始。
+- 侧栏对话面板、回复动作联动尚未开始（后续：3.3 面板与 3.4 动作联动已实现，见下）。
 
 ---
 
@@ -278,7 +278,7 @@ git：
 - 本地 SenseVoice 模型下载是运行期资源准备，不在仓库中；首次使用时由 DSH provider 的 `prepare`
   或 DSH 语音输入详情页完成。
 - 云识别不默认启用；用户显式在 DSH 语音输入设置里选择 DeepSeek 后，本插件才使用云端。
-- 侧栏对话面板已进入 3.3（见下）；回复动作联动尚未开始。
+- 侧栏对话面板已进入 3.3（见下）；回复动作联动尚未开始（后续：3.4 已实现，见下）。
 - 2026-12-15 用户决定：不改模型上下文逻辑，只把设置页文案与配置说明改成「历史查看条数」，
   明确只影响历史查看/侧栏显示（见下方小改动记录）。
 
@@ -368,3 +368,58 @@ git：
 - 验证：`node --test "tests/*.test.mjs"` 47/47 通过；`packages/core/package.json` JSON 解析通过。
   插件详情页的实际刷新显示待用户重新打开页面/重启 DSH 后确认。
 - 回滚点：commit `a7629da`。
+
+---
+
+## 迭代三 · 3.4 本地对话回复动作联动（实现与单测完成；待重启复验）
+
+### 改动文件
+
+- `packages/core/lib/chat-action.js`（新增，纯逻辑）：
+  - `chatActionNames(animations)`：只取 `animations.categories` 下全部动作（去重、保持配置顺序）；
+    待机 / 转向 / 拖拽 / 点击 / 移动 / 事件动画不进入对话动作池。
+  - `actionInstruction(names)`：与配图同句式的可选动作指令，要求模型在末尾另起一行写
+    `[动作:名称]`，没有合适的就不写。
+  - `extractChatAction(text, names)`：剥掉所有动作标记（含无效名称），只在命中白名单时采纳第一个；
+    兼容全角冒号与名称前后空白。
+- `packages/core/lib/index.js`：
+  - 配置：`chatAnimationEnabled` 默认 `false`，加入 `GLOBAL_DEFAULT_KEYS`（pet pack 可覆盖）、
+    `topFieldValid`、`saveUserConfig` 白名单与保存/校验错误提示。
+  - 生成：`generateChat` / `generateWith` 新增可选 `actions`；动作指令接在配图指令之后，
+    回复先剥动作再剥配图；`generateChatWithMemory` 把 `actions` 传入每一轮生成。
+  - 本地 `chatWithPet` 按 `chatAnimationEnabled === true ? chatActionNames(animations) : []` 求动作池，
+    传给三个生成分支；回复的 `action` 继续写入该轮 assistant 记忆。
+  - 播放：有动作时先 `playback.create` 并写 `anim` 叶子（含 `playbackId`），再写 `say` 气泡并带
+    `anim: false`，避免气泡触发的碎碎念动画顶掉动作；QQ 主人私聊与群聊/他人私聊路径没有传
+    `actions`，行为不变。
+- `packages/core/assets/config.jsonc`：新增全局默认 `"chatAnimationEnabled": false` 与作用域注释；
+  顶部全局默认字段清单同步更新。
+- `packages/core/lib/client.js`：设置页状态、加载、保存字段与「对话动作联动」开关；中英文文案与提示。
+- `packages/core/README.md`：功能列表、配置要点与未覆盖项同步。
+- 测试（新增 17 项，总计 64 项）：
+  - `tests/chat-action.test.mjs`（11 项）：动作范围、指令格式、标记剥离/白名单采纳/空名单。
+  - `tests/chat-action-wiring.test.mjs`（4 项）：默认配置关闭、宿主配置白名单、本地动作传递与
+    播放写回、设置页切换/保存/双语文案。
+  - `tests/chat-generate-actions.test.mjs`（2 项）：从真实 `generateWith` 源码抽出的动态测试，
+    用假 LLM 验证动作指令注入、标记解析；关闭时不注入也不解析。
+
+### 语义 / 范围
+
+- **默认关闭**；开启与关闭均在每次本地对话时按配置读取。
+- 仅覆盖本地桌宠对话（旧弹窗、右侧栏「桌宠对话」、`/chat` 命令共用 `chatWithPet`）；QQ 通道不变。
+- 只注入 `animations.categories`；没有分类动作时不注入也不解析。
+- 本轮不做：动作标记的历史上下文回填、右侧栏动作重播按钮、右键表情包发起带图碎碎念。
+  可见正文中的标记一定剥离；`memory.json` 的 assistant 轮保留 `action` 字段。
+- `chatAnimationEnabled` 是全局默认、pet pack 可在自己顶层覆盖，与 `chatImageEnabled` 同一口径。
+
+### 验证
+
+- `node --test "tests/*.test.mjs"`：**64/64 通过**（既有 47 + 新增 17）。
+- `index.js` / `client.js` / `chat-action.js` 均通过 `node --check`。
+- 动态测试未调用真实模型、未写用户记忆；真实重启与交互冒烟待做。
+- 待用户重启 DSH 后按以下顺序冒烟：
+  1. `/config` 出现 `chatAnimationEnabled: false`，设置页出现「对话动作联动」开关；
+  2. 开启开关并保存后，发送一条容易触发动作的本地消息（例如让它戴墨镜 / 表演一个动作）；
+  3. 观察宠物是否当场表演；回复正文不应出现 `[动作:...]`；该轮 assistant 记忆应带 `action`；
+  4. 再关闭开关保存，确认动作池不再注入且正文行为恢复。
+- 回滚点：commit `c730c8f`；tag 待真实模型冒烟后再补（拟 `iter3d-actions-20261215`）。
