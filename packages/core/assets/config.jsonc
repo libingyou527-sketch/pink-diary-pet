@@ -7,7 +7,7 @@
 //     写了就取代所属条目顶层那一份，留空则跟随条目（设置页有输入框）
 //   · 全局默认（本文件是默认值；用户在 main-config.jsonc 里写一次就对**所有宠物**生效，
 //     含 pet/<名>-config.json 定义的种类；种类文件自己写了则覆盖自己那份）：
-//     physics / font / confineToScreen / whisperImageEnabled / chatImageEnabled /
+//     physics / font / confineToScreen / whisperImageEnabled / chatImageEnabled / chatAnimationEnabled /
 //     chatMemoryRounds / whisperModel / chatModel / eventsRefreshSec
 //   · 条目级（每个条目一份：main 一份、每个种类各一份；种类文件顶层可覆盖）：
 //     whisperPrompt / memes / workStatusTexts / animations / animationWeights
@@ -51,6 +51,13 @@
   // 模型不选或选了不存在的图则不配图（对话配图是可选点缀，不强制每句都带）。
   // 必填布尔值；缺失即配置错误。改动后刷新或重启生效。
   "chatImageEnabled": true,
+  // ===================== 对话动作联动（全局默认，所有宠物共用；种类文件顶层可覆盖） =====================
+  // 开启后，本地对话会把 animations.categories 下可表演的动作清单交给模型：模型认为这句话
+  // 确实在演某个动作时，回复末尾会带 [动作:名称]，宠物当场演出来；没有合适的就只回文字。
+  // 只取 categories（待机 / 转向 / 拖拽 / 点击 / 移动 / 事件动画不参与），且只联本地对话；
+  // QQ 通道不发动作清单。每条消息都会附整张清单，会增加 token 消耗。
+  // 必填布尔值；默认关闭。改动后刷新或重启生效。
+  "chatAnimationEnabled": false,
   // ===================== 表情包：对话配图张数上限（全局默认，所有宠物共用；种类文件顶层可覆盖） =====================
   // 对话时发给模型的表情包清单**最多几张**（「前 N 张」= 配置里**写在前面的那 N 条**——
   // 想让哪几张优先被发出去，把它们的顺序往前挪即可；本文件里的书写顺序就是生效顺序）。

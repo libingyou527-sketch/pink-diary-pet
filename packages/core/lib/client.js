@@ -2827,6 +2827,8 @@ const zh = {
 	whisperImageToggleHint: "碎碎念时从表情包池随机抽一张，连同那句话一起显示（图片映射在配置文件顶层 memes）。token：碎碎念本来就每次生成都要调一次模型，配图只是把抽中那张的名称+描述（约 100 字符 / ≈60 token）加进同一次请求，增量可忽略。",
 	chatImageToggle: "对话配图",
 	chatImageToggleHint: "对话时由 AI 按当前语境从表情包池挑一张配图（可不挑；图片映射在配置文件顶层 memes）。token：每条消息都要把整张清单附进请求，当前约 1.1k 字符（≈650 token，约碎碎念配图的 11 倍），并随图片数量线性增长；关掉则一个字符都不附。",
+	chatAnimationToggle: "对话动作联动",
+	chatAnimationToggleHint: "开启后，本地对话会把可表演的动作清单（animations.categories 下全部动作）交给模型；模型认为这句话确实在演某个动作时，会在回复末尾附上 [动作:名称]，宠物当场表演，没有合适的就只回文字。token：每条消息都会附整张清单；关闭则完全不附。默认关闭，全局默认所有宠物共用（pet pack 可在种类文件顶层单独覆盖），QQ 通道不参与。",
 	confineToggle: "锁定在当前屏幕",
 	confineToggleHint: "多屏用户：开了之后宠物只在当前所在那块屏幕内活动——甩出去的宠物只在松手时所在那块屏内弹（屏缝当墙，不飞到隔壁屏），自主漫游也只在当前所在那块屏内走（越出屏缝的那一步直接取消）。关掉则照常跨屏飞行 / 跨屏行走。只影响桌面模式——浏览器 overlay 本来就只在视口内活动。",
 	physicsTitle: "物理（拖拽抛掷手感）",
@@ -3009,6 +3011,8 @@ const en = {
 	whisperImageToggleHint: "Attach one random meme from the pool to each whisper line (image mapping lives in the top-level `memes` config field). Tokens: a whisper already calls the model every cycle, so the image only appends the name + description of that one meme (~100 chars / ~60 tokens) to the same request — negligible.",
 	chatImageToggle: "Chat images",
 	chatImageToggleHint: "Let the AI pick one meme from the pool that fits the current context (optional; mapping lives in the top-level `memes` config field). Tokens: every message carries the whole catalog — currently ~1.1k chars (~650 tokens, about 11x the whisper case) and growing with the number of images; turning this off appends nothing at all.",
+	chatAnimationToggle: "Chat actions",
+	chatAnimationToggleHint: "When on, local chat sends the playable action list (all actions under animations.categories) to the model. If the reply genuinely performs one, the model appends an [动作:名称] marker and the pet performs it; otherwise it replies in text only. Tokens: every message carries the whole list; off appends nothing. Off by default, shared globally by all pets (a pet pack can override it in its own config file); QQ channels are not included.",
 	confineToggle: "Lock to the current screen",
 	confineToggleHint: "Multi-monitor: when on, the pet stays inside the screen it is currently on — a thrown pet bounces only inside the screen it was released on (screen seams act as walls, so it never flies to the neighbouring monitor), and autonomous wandering only walks within the screen it is currently on (a step that would cross the seam is simply cancelled). Turn this off to let it cross screens as usual. Desktop only — the browser overlay always stays inside the viewport anyway.",
 	physicsTitle: "Physics (drag & throw feel)",
@@ -3490,6 +3494,7 @@ function makePetConfigSection(rt) {
 		const [notifyVoiceEnabled, setNotifyVoiceEnabled] = useState(() => isNotifyVoiceEnabled());
 		const [whisperImage, setWhisperImage] = useState(false);
 		const [chatImage, setChatImage] = useState(false);
+		const [chatAnimation, setChatAnimation] = useState(false);
 		const [confineScreen, setConfineScreen] = useState(false);
 		const [physics, setPhysics] = useState({ ...DEFAULT_PHYSICS });
 		const [font, setFont] = useState({ ...DEFAULT_FONT });
@@ -3523,6 +3528,7 @@ function makePetConfigSection(rt) {
 			if (typeof m.notificationsEnabled === "boolean") setNotifyEnabled(m.notificationsEnabled);
 			if (typeof m.whisperImageEnabled === "boolean") setWhisperImage(m.whisperImageEnabled);
 			if (typeof m.chatImageEnabled === "boolean") setChatImage(m.chatImageEnabled);
+			if (typeof m.chatAnimationEnabled === "boolean") setChatAnimation(m.chatAnimationEnabled);
 			if (typeof m.confineToScreen === "boolean") setConfineScreen(m.confineToScreen);
 			if (m.physics && typeof m.physics === "object") setPhysics({
 				...DEFAULT_PHYSICS,
@@ -3687,6 +3693,7 @@ function makePetConfigSection(rt) {
 					notificationsEnabled: notifyEnabled$1,
 					whisperImageEnabled: whisperImage,
 					chatImageEnabled: chatImage,
+					chatAnimationEnabled: chatAnimation,
 					confineToScreen: confineScreen,
 					physics,
 					whisperModel,
@@ -4018,6 +4025,7 @@ function makePetConfigSection(rt) {
 							}),
 							toggleCell("whisperImageToggle", whisperImage, busy, setWhisperImage),
 							toggleCell("chatImageToggle", chatImage, busy, setChatImage),
+							toggleCell("chatAnimationToggle", chatAnimation, busy, setChatAnimation),
 							toggleCell("confineToggle", confineScreen, busy, setConfineScreen, true)
 						]
 					})]

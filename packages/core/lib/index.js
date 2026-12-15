@@ -24,6 +24,7 @@ import { createDshSpeechProvider } from "./dsh-speech-provider.js";
 import { createHearService } from "./speech-hear.js";
 import { DIARY_TOOL_PROMPT, parseDiaryMarkers, searchDiary, readDiaryEntry, resolveDayKey, formatDiarySearch, formatDiaryRead } from "./diary-tools.js";
 import { createVideoStoryboard } from "./video-storyboard.js";
+import { actionInstruction, chatActionNames, extractChatAction } from "./chat-action.js";
 
 //#region src/host/balance/internal.ts
 /**
@@ -683,8 +684,9 @@ const TIMEOUT_MS = 6e4;
 function imageInstruction(pool) {
 	return "\n\n[配图] 回复结尾可选附一张表情包给用户看，从下列清单里挑最贴合当前语境的：\n" + memeCatalog(pool) + "\n挑中就在回复最后另起一行写 [图:名称]（名称原样照抄）；没有合适的就完全不要写这个标记。";
 }
-async function generateChat(ctx, system, history, userText, pool = [], preferred, images = [], sessionId = "dsh-pet-chat") {
+async function generateChat(ctx, system, history, userText, pool = [], preferred, images = [], sessionId = "dsh-pet-chat", actions = []) {
 	const imageList = Array.isArray(images) ? images.filter(Boolean) : images ? [images] : [];
+	const actionNames = Array.isArray(actions) ? actions.filter((name) => typeof name === "string" && name !== "") : [];
 	const candidates = modelCandidates(ctx, preferred);
 	if (candidates.length === 0) return {
 		ok: false,
@@ -703,7 +705,7 @@ async function generateChat(ctx, system, history, userText, pool = [], preferred
 		message: noTextReason(void 0)
 	};
 	for (const [i, sel] of candidates.entries()) {
-		const result = await generateWith(ctx, llm, sel, system, history, userText, pool, imageList, sessionId);
+		const result = await generateWith(ctx, llm, sel, system, history, userText, pool, imageList, sessionId, actionNames);
 		if (result.ok) return result;
 		last = result;
 		// 失败时落一行日志（纯文本），便于区分"配置模型失败"与"默认模型失败"
@@ -721,7 +723,7 @@ async function generateChat(ctx, system, history, userText, pool = [], preferred
 	return last;
 }
 /** 用**一个**确定的 provider/model 跑一次对话生成（候选链的一环；失败原样返回结构化原因，不吞） */
-async function generateWith(ctx, llm, sel, system, history, userText, pool, images = [], sessionId = "dsh-pet-chat") {
+async function generateWith(ctx, llm, sel, system, history, userText, pool, images = [], sessionId = "dsh-pet-chat", actions = []) {
 	const imageList = Array.isArray(images) ? images.filter(Boolean) : images ? [images] : [];
 	const historyMessages = history.map((m) => m.role === "user" ? createUserMessage({
 		content: [{
@@ -742,6 +744,8 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 	const deadline = AbortSignal.timeout(TIMEOUT_MS);
 	const supportsOff = await supportsReasoningOff(ctx, sel.provider, sel.model);
 	const wantImage = pool.length > 0;
+	const wantAction = actions.length > 0;
+	const instruction = (wantImage ? imageInstruction(pool) : "") + (wantAction ? actionInstruction(actions) : "");
 	const options = {
 		provider: sel.provider,
 		model: sel.model,
@@ -750,7 +754,7 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 			content: [
 				{
 					type: "text",
-					text: wantImage ? userText + imageInstruction(pool) : userText
+					text: instruction === "" ? userText : userText + instruction
 				},
 				...imageList.map((attachment) => ({ type: "image", attachment }))
 			],
@@ -778,18 +782,17 @@ async function generateWith(ctx, llm, sel, system, history, userText, pool, imag
 		reason: "generate-error",
 		message: noTextReason(assembler.finish)
 	};
-	if (!wantImage) return {
+	if (!wantImage && !wantAction) return {
 		ok: true,
 		text
 	};
-	const picked = extractChatImage(text, pool);
-	return picked.image ? {
+	const acted = wantAction ? extractChatAction(text, actions) : { text };
+	const picked = wantImage ? extractChatImage(acted.text, pool) : { text: acted.text };
+	return {
 		ok: true,
 		text: picked.text,
-		image: picked.image
-	} : {
-		ok: true,
-		text: picked.text
+		...(picked.image ? { image: picked.image } : {}),
+		...(acted.action ? { action: acted.action } : {})
 	};
 }
 
@@ -836,6 +839,7 @@ const ID_FORBIDDEN = /[\\/:\x00-\x1f]/;
 *   - `chatMemoryRounds`：带多少历史进上下文 = token 成本
 *   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
 *   - `whisperImageEnabled` / `chatImageEnabled`：要不要把表情包清单附进请求 = token 成本
+*   - `chatAnimationEnabled`：要不要把可表演动作清单附进对话请求 = token 成本
 *   - `chatImageLimit`：对话那张清单**最多几张**——同属 token 成本（清单每条消息都附）
 *   - `eventsRefreshSec`：多久调一次模型 / 拉一次余额 = 成本与节奏。注意它内部两个键的**消费端**
 *     不同：`.whisper` 按宠物所属条目读（种类可覆盖）；`.balance` 只读 main 条目
@@ -860,6 +864,7 @@ const GLOBAL_DEFAULT_KEYS = [
 	"confineToScreen",
 	"whisperImageEnabled",
 	"chatImageEnabled",
+	"chatAnimationEnabled",
 	"chatImageLimit",
 	"chatMemoryRounds",
 	"whisperModel",
@@ -1029,6 +1034,7 @@ function topFieldValid(key, value) {
 		case "notificationsEnabled": return typeof value === "boolean";
 		case "whisperImageEnabled": return typeof value === "boolean";
 		case "chatImageEnabled": return typeof value === "boolean";
+		case "chatAnimationEnabled": return typeof value === "boolean";
 		case "confineToScreen": return typeof value === "boolean";
 		case "animations": return animationsValid(value);
 		case "animationWeights": return weightsValid(value);
@@ -1274,6 +1280,8 @@ function saveUserConfig(raw, existing) {
 	if (wie !== void 0 && typeof wie !== "boolean") return null;
 	const cie = o.chatImageEnabled;
 	if (cie !== void 0 && typeof cie !== "boolean") return null;
+	const cae = o.chatAnimationEnabled;
+	if (cae !== void 0 && typeof cae !== "boolean") return null;
 	const cts = o.confineToScreen;
 	if (cts !== void 0 && typeof cts !== "boolean") return null;
 	const ph = o.physics;
@@ -1296,6 +1304,7 @@ function saveUserConfig(raw, existing) {
 	if (ne !== void 0) outConfig.notificationsEnabled = ne;
 	if (wie !== void 0) outConfig.whisperImageEnabled = wie;
 	if (cie !== void 0) outConfig.chatImageEnabled = cie;
+	if (cae !== void 0) outConfig.chatAnimationEnabled = cae;
 	if (cts !== void 0) outConfig.confineToScreen = cts;
 	if (ph !== void 0) outConfig.physics = ph;
 	if (fo !== void 0) outConfig.font = fo;
@@ -1307,6 +1316,7 @@ function saveUserConfig(raw, existing) {
 	if (ne !== void 0) bodyOwned.add("notificationsEnabled");
 	if (wie !== void 0) bodyOwned.add("whisperImageEnabled");
 	if (cie !== void 0) bodyOwned.add("chatImageEnabled");
+	if (cae !== void 0) bodyOwned.add("chatAnimationEnabled");
 	if (cts !== void 0) bodyOwned.add("confineToScreen");
 	if (ph !== void 0) bodyOwned.add("physics");
 	if (fo !== void 0) bodyOwned.add("font");
@@ -4854,15 +4864,15 @@ const stripVideoMarker = (generated) => {
     const cleaned = text.replace(VIDEO_STORYBOARD_MARKER_RE, "").replace(/\n{3,}/g, "\n\n").trim();
     return { ...generated, text: cleaned || "[视频分镜已生成，但模型没有给出文字回复]" };
 };
-const generateChatWithMemory = async ({ system, history, text, pool, images, found, memoryScopes = [], videos = [] }) => {
+const generateChatWithMemory = async ({ system, history, text, pool, images, found, memoryScopes = [], videos = [], actions = [] }) => {
     const model = configuredModel(found.conf, "chatModel");
     const timedText = text + chatTail(new Date(), emojiInstruction());
     let imageList = Array.isArray(images) ? [...images] : [];
     if ((!memoryBlockStore || !Array.isArray(memoryScopes) || memoryScopes.length === 0) && videos.length === 0) {
-        return generateChat(ctx, system, history, timedText, pool, model, imageList);
+        return generateChat(ctx, system, history, timedText, pool, model, imageList, void 0, actions);
     }
     let currentText = timedText;
-    let generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+    let generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
     if (!generated.ok) return generated;
     const videoMatch = String(generated.text ?? "").match(VIDEO_STORYBOARD_MARKER_RE);
     if (videoMatch) {
@@ -4896,7 +4906,7 @@ const generateChatWithMemory = async ({ system, history, text, pool, images, fou
             return { ok: true, text: "[视频解析失败，请稍后再试]" };
         }
         currentText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里。请直接看图回答；不要输出 [[video_storyboard: ...]] 标记，也不要再请求工具。";
-        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
         if (!generated.ok) return generated;
         generated = stripVideoMarker(generated);
     }
@@ -4943,7 +4953,7 @@ const generateChatWithMemory = async ({ system, history, text, pool, images, fou
             ? "\n如果还需要确认原文，现在可以再输出一次 [[decompress_old_memory: b<id>]] 或 [[read_diary: 日期]]；这是最后一次工具机会。"
             : "\n现在工具结果已经返回。请直接用自然语言回答用户当前问题；不要输出任何工具标记，也不要再请求工具。不要编造结果里没有的内容。";
         currentText += "\n\n【工具结果】\n" + results.join("\n\n") + hint;
-        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList);
+        generated = await generateChat(ctx, system, history, currentText, pool, model, imageList, void 0, actions);
         if (!generated.ok) return generated;
     }
     const finalText = String(generated.text ?? "");
@@ -6006,6 +6016,7 @@ ctx.effect(() => {
 			chatText += "\n\n【视频分镜已生成】\n分镜图已经作为图片附件附在用户消息里；请直接看图回答，不要输出 [[video_storyboard: ...]] 标记。";
 		}
 		const pool = found.conf.chatImageEnabled === true ? limitPool(readMemePool(found.conf.memes, memeDirsFor(found.entry)), Number(found.conf.chatImageLimit)) : [];
+		const chatActionList = found.conf.chatAnimationEnabled === true ? chatActionNames(found.conf.animations) : [];
 		const snapshot = await withMemoryLock(async () => {
 			const mem = await readMemory();
 			const bucket = mem[found.entry];
@@ -6036,15 +6047,16 @@ ctx.effect(() => {
 				console.warn("[dsh-pet] 截屏失败：" + (error?.message ?? error));
 			}
 			if (screenImage) {
-				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【主人当前屏幕的截图已附在用户消息里，请直接看图回答；不要提截图、附件、OCR 或 AI。】", pool, images: [...localImages, screenImage], found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【主人当前屏幕的截图已附在用户消息里，请直接看图回答；不要提截图、附件、OCR 或 AI。】", pool, images: [...localImages, screenImage], found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 			} else {
-				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【本来想看一眼屏幕，但截屏失败了；请自然回答，不要提截图或失败。】", pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+				generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText + "\n\n【本来想看一眼屏幕，但截屏失败了；请自然回答，不要提截图或失败。】", pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 			}
 		} else {
-			generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
+			generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool, images: localImages, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [], actions: chatActionList });
 		}
 		if (!generated.ok) return generated;
 		const final = finalizeEmojiReply(generated.text, userText);
+		const action = typeof generated.action === "string" && generated.action ? generated.action : "";
 		const now = Date.now();
 		const userMessage = {
 			role: "user",
@@ -6060,7 +6072,7 @@ ctx.effect(() => {
 			ts: now,
 			source,
 			...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
-			...(typeof generated.action === "string" && generated.action ? { action: generated.action } : {})
+			...(action ? { action } : {})
 		};
 		const committed = await memoryData.commitTurn({
 			entry: found.entry,
@@ -6073,8 +6085,20 @@ ctx.effect(() => {
 		} else {
 			console.log("[dsh-pet] 生成期间历史被删除/清空，跳过写回 pet=" + petId);
 		}
+		if (action) {
+			const record = playback.create(petId, action);
+			state.writePet(petId, "anim", {
+				name: action,
+				playbackId: record.playbackId
+			});
+		}
 		const pic = final.emoji ? { url: final.emoji.url } : generated.image ? { image: generated.image } : {};
-		state.writePet(petId, "say", { text: final.text, ...pic, voice: final.voice === true });
+		state.writePet(petId, "say", {
+			text: final.text,
+			...pic,
+			voice: final.voice === true,
+			...(action ? { anim: false } : {})
+		});
 		return {
 			ok: true,
 			text: final.text,
@@ -6458,7 +6482,7 @@ ctx.effect(() => {
 				if (!clean) return {
 					kind: "json",
 					status: 400,
-					obj: { error: "invalid pet config: expected { pets:[{name?,id,size,balanceEnabled,display,position:{corner,marginX,marginY}}] }（display 为 web/desktop/both/none 之一；可选顶层 notificationsEnabled / whisperImageEnabled / chatImageEnabled 布尔；可选宠物布尔 whisperEnabled / workStatusEnabled / fixedEnabled）" }
+					obj: { error: "invalid pet config: expected { pets:[{name?,id,size,balanceEnabled,display,position:{corner,marginX,marginY}}] }（display 为 web/desktop/both/none 之一；可选顶层 notificationsEnabled / whisperImageEnabled / chatImageEnabled / chatAnimationEnabled 布尔；可选宠物布尔 whisperEnabled / workStatusEnabled / fixedEnabled）" }
 				};
 				if (url.searchParams.get("force") !== "1" && userConfigUnparsable(configPaths)) return {
 					kind: "json",
