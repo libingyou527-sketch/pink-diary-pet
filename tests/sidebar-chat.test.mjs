@@ -4,8 +4,8 @@ import test from "node:test";
 
 /**
  * The pet client is a hand-bundled browser module. Load the real
- * `sidebar-chat-core` region so the registration contract and the URL/round
- * helpers are the exact code the page executes.
+ * `sidebar-chat-core` region so route, memory and timeline helpers are the
+ * exact code the page executes.
  */
 const clientSource = await readFile(
     new URL("../packages/core/lib/client.js", import.meta.url),
@@ -16,7 +16,7 @@ const end = clientSource.indexOf("//#endregion", start);
 assert.notEqual(start, -1, "client.js must keep the sidebar-chat-core region");
 assert.notEqual(end, -1, "client.js must close the sidebar-chat-core region");
 const core = new Function(
-    clientSource.slice(start, end) + "\nreturn { sidebarChatHistoryUrl, sidebarChatSendUrl, sidebarChatDeleteUrl, sidebarChatImageUrl, groupSidebarChatRounds, sidebarChatImagesOf, chatImageMediaType, chatImageFilesFromFileList, chatImageFilesFromClipboard, readChatImageFile, registerSidebarChatTab, sidebarChatRefreshEvents };"
+    clientSource.slice(start, end) + "\nreturn { SIDEBAR_MEMORY_ROUTE, SIDEBAR_CHAT_VISIBLE_INITIAL, SIDEBAR_CHAT_VISIBLE_STEP, sidebarChatSendUrl, sidebarChatImageUrl, sidebarChatImagesOf, sidebarChatMemoryMessages, sidebarChatVisibleSlice, sidebarChatBuildTimeline, sidebarChatContentParts, sidebarChatAudioSource, chatImageMediaType, chatImageFilesFromFileList, chatImageFilesFromClipboard, readChatImageFile, registerSidebarChatTab, sidebarChatRefreshEvents };"
 )();
 const uiStart = clientSource.indexOf("//#region sidebar-chat-ui");
 const uiEnd = clientSource.indexOf("//#endregion", uiStart);
@@ -28,6 +28,101 @@ const buildSidebarChatPanel = new Function(
     "playReplyVoice",
     clientSource.slice(start, uiEnd) + "\nreturn makeSidebarChatPanel;"
 );
+
+function walk(node, visit) {
+    if (node === null || node === undefined || typeof node === "boolean") return;
+    if (Array.isArray(node)) {
+        for (const item of node) walk(item, visit);
+        return;
+    }
+    if (typeof node === "object") {
+        visit(node);
+        if (node.props?.children !== undefined) walk(node.props.children, visit);
+    }
+}
+
+function textOf(node) {
+    if (node === null || node === undefined || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join(" ");
+    if (typeof node === "object") return textOf(node.props?.children);
+    return "";
+}
+
+function panelStates(overrides = {}) {
+    // Order must match makeSidebarChatPanel's useState calls.
+    return [
+        overrides.pets ?? [],
+        overrides.petId ?? "",
+        overrides.memory ?? null,
+        overrides.loading ?? false,
+        overrides.sending ?? false,
+        overrides.error ?? "",
+        overrides.loadError ?? "",
+        overrides.visibleCount ?? 10,
+        overrides.draft ?? "",
+        overrides.pendingImages ?? [],
+        overrides.capturing ?? false,
+        overrides.dragOver ?? false
+    ];
+}
+
+function renderPanel(states) {
+    let stateIndex = 0;
+    let refCount = 0;
+    const makePanel = buildSidebarChatPanel(
+        () => [],
+        async () => ({ ok: false }),
+        async () => {}
+    );
+    const Panel = makePanel({
+        h: (type, props) => ({ type, props: props ?? {} }),
+        useState(initial) {
+            const value = states[stateIndex];
+            stateIndex += 1;
+            return [value === undefined ? initial : value, () => {}];
+        },
+        useEffect() {},
+        useRef(initial) {
+            refCount += 1;
+            return { current: initial };
+        },
+        memeImageUrl: (name, base, root) => base + "/pic/memes/" + encodeURIComponent(root) + "/" + encodeURIComponent(name) + ".png",
+        t: (key) => key
+    });
+    return { tree: Panel(), stateIndex, refCount };
+}
+
+function makeMessages(prefix, count, startTs) {
+    return Array.from({ length: count }, (_, index) => ({
+        role: index % 2 === 0 ? "user" : "assistant",
+        content: prefix + "-" + index,
+        ts: startTs + index * 60_000,
+        source: "local"
+    }));
+}
+
+function memoryFixture() {
+    const mainMessages = makeMessages("main", 15, 1_760_000_000_000);
+    mainMessages[11].source = "qq";
+    mainMessages[12].images = [{ file: "picture-old.webp", description: "旧图" }];
+    mainMessages[13].meme = "cat";
+    const sideMessages = makeMessages("side", 4, 1_760_000_000_000);
+    return {
+        ok: true,
+        path: "C:/tmp/memory.json",
+        mtime: 1,
+        data: {
+            main: { main: { messages: mainMessages } },
+            kind: { side: { messages: sideMessages } }
+        }
+    };
+}
+
+const petsFixture = [
+    { id: "main", name: "絮", assetRoot: "main" },
+    { id: "side", name: "小蓝", assetRoot: "kind" }
+];
 
 test("sidebar tab registration uses the DSH tab contract and disposes both registrations", () => {
     let definition;
@@ -119,15 +214,14 @@ test("sidebar tab registration is optional when sidebarRightTabs is absent", () 
     }
 });
 
-test("sidebar chat routes stay owner-local and respect the configured history window", () => {
+test("sidebar chat sends through /chat and reads the memory snapshot directly", () => {
     const petId = "a b/主";
-    const encoded = encodeURIComponent(petId);
-    assert.equal(core.sidebarChatHistoryUrl(petId), "/dsh-pet-7340/chat?pet=" + encoded);
-    assert.equal(core.sidebarChatHistoryUrl(petId).includes("rounds="), false);
-    assert.equal(core.sidebarChatSendUrl("main"), "/dsh-pet-7340/chat?pet=main&surface=any");
-    assert.equal(core.sidebarChatDeleteUrl("main", [41, 42]), "/dsh-pet-7340/chat?pet=main&ts=41&ts=42");
-    assert.equal(core.sidebarChatDeleteUrl("main", []), "/dsh-pet-7340/chat?pet=main");
+    assert.equal(core.SIDEBAR_MEMORY_ROUTE, "/dsh-pet-memory");
+    assert.equal(core.sidebarChatSendUrl(petId), "/dsh-pet-7340/chat?pet=" + encodeURIComponent(petId) + "&surface=any");
+    assert.equal(core.sidebarChatSendUrl("main").includes("rounds="), false);
     assert.equal(core.sidebarChatImageUrl("picture-a b.webp"), "/dsh-pet-7340/chat-image?file=picture-a%20b.webp");
+    assert.equal(core.SIDEBAR_CHAT_VISIBLE_INITIAL, 10);
+    assert.equal(core.SIDEBAR_CHAT_VISIBLE_STEP, 20);
 });
 
 test("sidebar chat refresh events notify only current subscribers", () => {
@@ -139,47 +233,54 @@ test("sidebar chat refresh events notify only current subscribers", () => {
     assert.deepEqual(seen, ["main"]);
 });
 
-test("sidebar chat groups stored messages into delete-sized rounds", () => {
-    const rounds = core.groupSidebarChatRounds([
-        { role: "user", content: "在吗", ts: 10 },
-        { role: "assistant", content: "在的", ts: 10 },
-        { role: "user", content: "今天累吗", ts: 20 },
-        { role: "assistant", content: "有点", ts: 20 },
-        { role: "user", content: "没有时间戳" },
-        { role: "tool", content: "ignored", ts: 30 }
-    ]);
-    assert.equal(rounds.length, 3);
-    assert.equal(rounds[0].ts, 10);
-    assert.equal(rounds[0].user.text, "在吗");
-    assert.equal(rounds[0].assistant.text, "在的");
-    assert.equal(rounds[1].user.text, "今天累吗");
-    assert.equal(rounds[1].assistant.text, "有点");
-    assert.equal(rounds[2].ts, 0);
-    assert.equal(rounds[2].user.text, "没有时间戳");
-    assert.equal(rounds.some((round) => round.user?.text === "ignored"), false);
+test("memory snapshot extraction is scoped to the selected pet and entry", () => {
+    const payload = memoryFixture();
+    const main = core.sidebarChatMemoryMessages(payload, "main", "main");
+    const side = core.sidebarChatMemoryMessages(payload, "side", "kind");
+    assert.equal(main.length, 15);
+    assert.equal(main[0].content, "main-0");
+    assert.equal(side.length, 4);
+    assert.equal(side[0].content, "side-0");
+    assert.equal(main.some((message) => String(message.content).startsWith("side")), false);
+    assert.equal(core.sidebarChatMemoryMessages(payload, "side", "missing-root").length, 4);
+    assert.deepEqual(core.sidebarChatMemoryMessages(payload, "ghost", "main"), []);
+    assert.deepEqual(core.sidebarChatMemoryMessages({ ok: false, error: "missing" }, "main", "main"), []);
 });
 
-test("sidebar chat grouping keeps old image references and assistant memes without extra metadata", () => {
-    const rounds = core.groupSidebarChatRounds([
-        {
-            role: "user",
-            content: "看这个",
-            ts: 30,
-            images: [
-                { file: "picture-one.webp", description: "旧图", data: "not-for-memory", width: 100 },
-                { file: "picture-two.webp" },
-                { note: "no file" }
-            ]
-        },
-        { role: "assistant", content: "看到了", ts: 30, meme: "cat" }
-    ]);
-    assert.equal(rounds.length, 1);
-    assert.deepEqual(rounds[0].user.images, [
-        { file: "picture-one.webp", description: "旧图" },
-        { file: "picture-two.webp" }
-    ]);
-    assert.equal(rounds[0].assistant.meme, "cat");
-    assert.equal("images" in rounds[0].assistant, false);
+test("visible slice starts at ten latest messages and exposes older messages in steps of twenty", () => {
+    const messages = Array.from({ length: 45 }, (_, index) => index);
+    const first = core.sidebarChatVisibleSlice(messages, 10);
+    assert.deepEqual(first.visible, messages.slice(-10));
+    assert.equal(first.hasOlder, true);
+    const afterClick = core.sidebarChatVisibleSlice(messages, 10 + 20);
+    assert.equal(afterClick.visible.length, 30);
+    assert.equal(afterClick.visible[0], 15);
+    assert.equal(afterClick.hasOlder, true);
+    const afterSecondClick = core.sidebarChatVisibleSlice(messages, 10 + 20 + 20);
+    assert.equal(afterSecondClick.visible.length, 45);
+    assert.equal(afterSecondClick.hasOlder, false);
+    assert.equal(core.sidebarChatVisibleSlice(messages, 0).hasOlder, true);
+});
+
+test("message timeline keeps day separators, time gaps, emoji parts and audio sources", () => {
+    const dayStart = new Date(2026, 0, 1, 10, 0, 0).getTime();
+    const messages = [
+        { role: "user", content: "a", ts: dayStart },
+        { role: "assistant", content: "b", ts: dayStart + 30 * 60_000 },
+        { role: "user", content: "c", ts: dayStart + 3 * 60 * 60_000 },
+        { role: "assistant", content: "d", ts: dayStart + 24 * 60 * 60_000 }
+    ];
+    const items = core.sidebarChatBuildTimeline(messages);
+    assert.deepEqual(items.map((item) => item.type), ["day", "message", "message", "time", "message", "day", "message"]);
+    assert.equal(items[0].ts, dayStart);
+    assert.equal(items[3].ts, messages[2].ts);
+
+    const { text, parts } = core.sidebarChatContentParts("[01-02 03:04:05] 你好[表情:开心]！");
+    assert.equal(text, "你好[表情:开心]！");
+    assert.deepEqual(parts.map((part) => part.type), ["text", "emoji", "text"]);
+    assert.equal(parts[1].name, "开心");
+    assert.equal(core.sidebarChatAudioSource({ audioUrl: "voice.wav" }), "voice.wav");
+    assert.equal(core.sidebarChatAudioSource({}), "");
 });
 
 test("chat image helpers restrict file types and read clipboard files/items", () => {
@@ -217,138 +318,90 @@ test("readChatImageFile rejects unsupported and oversized files before reading",
     );
 });
 
-test("sidebar chat copy exists in both languages and keeps the history-view semantics", () => {
+test("sidebar memory UI copy exists in both languages and no old deletion/history-note copy remains", () => {
     const keys = [...new Set([...clientSource.matchAll(/\b(sidebarChat[A-Za-z0-9]+)\s*:/g)].map((match) => match[1]))];
     assert.ok(keys.length >= 20, "expected the sidebar chat locale key set");
     for (const key of keys) {
         const count = (clientSource.match(new RegExp("\\b" + key + "\\s*:", "g")) ?? []).length;
         assert.equal(count, 2, key + " must be defined in both zh and en");
     }
-    assert.match(clientSource, /sidebarChatHistoryNote: "显示最近 \{n\} 轮；由设置页「历史查看条数」决定，不影响模型上下文。"/);
-    assert.match(clientSource, /sidebarChatConfirmClear: "[^"]*QQ 对话不受影响/);
+    assert.match(clientSource, /sidebarChatLoadOlder: "加载更早的记录"/);
+    assert.match(clientSource, /sidebarChatLoadOlder: "Load older messages"/);
+    assert.match(clientSource, /SIDEBAR_CHAT_VISIBLE_INITIAL = 10/);
+    assert.match(clientSource, /SIDEBAR_CHAT_VISIBLE_STEP = 20/);
+    assert.doesNotMatch(clientSource, /chatMemoryRounds|chatMemory: "历史查看条数"|sidebarChatHistoryNote/);
+    assert.doesNotMatch(clientSource, /sidebarChatDeleteSelected|sidebarChatClearHistory|sidebarChatConfirm|sidebarChatSelectRound/);
+    assert.doesNotMatch(clientSource, /删除桌宠的本地对话历史|View or delete your pet/);
     assert.match(clientSource, /registerSidebarChatTab\(ctx, \{/);
 });
 
-test("sidebar chat component gets locale from its runtime and renders children through jsx-runtime props", () => {
-    const states = [
-        [{ id: "main", name: "絮" }],
-        "main",
-        [
-            { role: "user", content: "在吗", ts: 10 },
-            { role: "assistant", content: "在的", ts: 10 }
-        ],
-        5,
-        false,
-        false,
-        false,
-        "",
-        [],
-        null,
-        ""
-    ];
-    let stateIndex = 0;
-    let refCount = 0;
-    const makePanel = buildSidebarChatPanel(
-        () => [],
-        async () => ({ ok: false }),
-        async () => {}
-    );
-    const Panel = makePanel({
-        // Real react/jsx-runtime's third argument is a key, never children.
-        h: (type, props) => ({ type, props: props ?? {} }),
-        useState(initial) {
-            const value = states[stateIndex];
-            stateIndex += 1;
-            return [value === undefined ? initial : value, () => {}];
-        },
-        useEffect() {},
-        useRef(initial) {
-            refCount += 1;
-            return { current: initial };
-        },
-        memeImageUrl: (name, base, root) => base + "/pic/memes/" + encodeURIComponent(root) + "/" + encodeURIComponent(name) + ".png",
-        t: (key) => key
-    });
-    const tree = Panel();
-    const textOf = (node) => {
-        if (node === null || node === undefined || typeof node === "boolean") return "";
-        if (typeof node === "string" || typeof node === "number") return String(node);
-        if (Array.isArray(node)) return node.map(textOf).join(" ");
-        if (typeof node === "object") return textOf(node.props?.children);
-        return "";
-    };
-    const text = textOf(tree);
-    assert.ok(stateIndex >= 10);
-    assert.ok(refCount >= 4);
-    assert.match(text, /在吗/);
-    assert.match(text, /在的/);
-    assert.match(text, /sidebarChatSend/);
-    assert.notEqual(tree?.props?.children, undefined);
-});
-
-test("sidebar chat renders archived images/memes and exposes all image input controls", () => {
-    const states = [
-        [{ id: "main", name: "絮", assetRoot: "main" }],
-        "main",
-        [
-            { role: "user", content: "看这个", ts: 10, images: [{ file: "picture-old.webp", description: "旧图" }] },
-            { role: "assistant", content: "看到了", ts: 10, meme: "cat" }
-        ],
-        5,
-        false,
-        false,
-        false,
-        "",
-        [],
-        null,
-        "",
-        [],
-        false,
-        false
-    ];
-    let stateIndex = 0;
-    const makePanel = buildSidebarChatPanel(
-        () => [],
-        async () => ({ ok: false }),
-        async () => {}
-    );
-    const Panel = makePanel({
-        h: (type, props) => ({ type, props: props ?? {} }),
-        useState(initial) {
-            const value = states[stateIndex];
-            stateIndex += 1;
-            return [value === undefined ? initial : value, () => {}];
-        },
-        useEffect() {},
-        useRef(initial) {
-            return { current: initial };
-        },
-        memeImageUrl: (name, base, root) => base + "/pic/memes/" + encodeURIComponent(root) + "/" + encodeURIComponent(name) + ".png",
-        t: (key) => key
-    });
-    const tree = Panel();
+test("sidebar panel renders the selected pet memory, images, memes and load-older control", () => {
+    const memory = memoryFixture();
+    const { tree, stateIndex, refCount } = renderPanel(panelStates({
+        pets: petsFixture,
+        petId: "main",
+        memory,
+        visibleCount: 10
+    }));
+    assert.equal(stateIndex, 12);
+    assert.ok(refCount >= 10);
     const nodes = [];
-    const walk = (node) => {
-        if (node === null || node === undefined || typeof node === "boolean") return;
-        if (Array.isArray(node)) {
-            node.forEach(walk);
-            return;
-        }
-        if (typeof node === "object") {
-            nodes.push(node);
-            if (node.props?.children) walk(node.props.children);
-        }
-    };
-    walk(tree);
+    walk(tree, (node) => nodes.push(node));
+    const content = textOf(tree);
+    assert.equal(content.includes("main-14"), true);
+    assert.equal(content.includes("main-5"), true);
+    assert.equal(content.includes("main-4"), false);
+    assert.equal(content.includes("side-0"), false);
+    assert.equal(content.includes("side-3"), false);
+    assert.equal(nodes.filter((node) => typeof node.props?.["data-role"] === "string").length, 10);
+    assert.equal(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatLoadOlder"), true);
+    assert.equal(nodes.some((node) => node.type === "input" && node.props.type === "checkbox"), false);
+    assert.equal(nodes.some((node) => node.type === "button" && /^(sidebarChatDelete|sidebarChatClear|sidebarChatConfirm)/.test(String(node.props.children))), false);
+
     const imageSrcs = nodes.filter((node) => node.type === "img").map((node) => node.props.src);
     assert.ok(imageSrcs.includes("/dsh-pet-7340/chat-image?file=picture-old.webp"));
     assert.ok(imageSrcs.includes("/dsh-pet-7340/pic/memes/main/cat.png"));
-    const linkHrefs = nodes.filter((node) => node.type === "a").map((node) => node.props.href);
-    assert.ok(linkHrefs.includes("/dsh-pet-7340/chat-image?file=picture-old.webp"));
-    assert.ok(nodes.some((node) => node.type === "input" && node.props.type === "file" && node.props.accept === "image/png,image/jpeg,image/webp,image/gif" && node.props.multiple === true));
-    assert.ok(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatUploadImage"));
-    assert.ok(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatScreenshot"));
+    assert.equal(nodes.some((node) => node.type === "a" && node.props.href === "/dsh-pet-7340/chat-image?file=picture-old.webp"), true);
+    assert.equal(nodes.some((node) => node.type === "input" && node.props.type === "file" && node.props.accept === "image/png,image/jpeg,image/webp,image/gif" && node.props.multiple === true), true);
+    assert.equal(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatUploadImage"), true);
+    assert.equal(nodes.some((node) => node.type === "button" && node.props.children === "sidebarChatScreenshot"), true);
     assert.equal(typeof tree.props.onDragOver, "function");
     assert.equal(typeof tree.props.onDrop, "function");
     assert.equal(typeof tree.props.onPaste, "function");
+
+    const rootChildren = tree.props.children;
+    const toolsIndex = rootChildren.findIndex((node) => node?.props?.className === "dsh-xilian-chat-tools");
+    const composerIndex = rootChildren.findIndex((node) => node?.props?.className === "dsh-xilian-chat-composer");
+    assert.ok(toolsIndex > -1 && composerIndex > -1 && toolsIndex < composerIndex, "upload/screenshot tools must sit above the input");
+});
+
+test("loading more reveals older messages and hides the load-older control at the end", () => {
+    const memory = memoryFixture();
+    const loaded = renderPanel(panelStates({
+        pets: petsFixture,
+        petId: "main",
+        memory,
+        visibleCount: 15
+    }));
+    const loadedNodes = [];
+    walk(loaded.tree, (node) => loadedNodes.push(node));
+    assert.equal(loadedNodes.filter((node) => typeof node.props?.["data-role"] === "string").length, 15);
+    assert.equal(loadedNodes.some((node) => node.type === "button" && node.props.children === "sidebarChatLoadOlder"), false);
+    assert.match(textOf(loaded.tree), /main-0/);
+});
+
+test("sidebar panel can render the second pet memory without leaking main pet history", () => {
+    const { tree } = renderPanel(panelStates({
+        pets: petsFixture,
+        petId: "side",
+        memory: memoryFixture(),
+        visibleCount: 10
+    }));
+    const content = textOf(tree);
+    assert.equal(content.includes("side-0"), true);
+    assert.equal(content.includes("side-3"), true);
+    assert.equal(content.includes("main-14"), false);
+    const nodes = [];
+    walk(tree, (node) => nodes.push(node));
+    assert.equal(nodes.filter((node) => typeof node.props?.["data-role"] === "string").length, 4);
 });

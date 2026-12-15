@@ -17,7 +17,7 @@ import { createMemoryBlockStore } from "./memory-blocks.js";
 import { createStructuredSummaryWorker } from "./memory-summary.js";
 import { prepareStructuredContext } from "./memory-context.js";
 import { executeMemoryTool, parseMemoryToolMarkers, buildMemoryToolPrompt } from "./memory-tools.js";
-import { createChatMemoryStore, parseTimestampList } from "./memory-chat-store.js";
+import { createChatMemoryStore } from "./memory-chat-store.js";
 import { createMemoryProviderRegistry, createSpeechProviderRegistry, createVoiceProviderRegistry } from "./pet-providers.js";
 import { createWhisperStagger } from "./whisper-stagger.js";
 import { createDshSpeechProvider } from "./dsh-speech-provider.js";
@@ -836,8 +836,7 @@ const ID_FORBIDDEN = /[\\/:\x00-\x1f]/;
 * **所有条目**的默认值；种类文件 `pet/<名>-config.json` 仍可在自己顶层覆盖（写了就用自己那份）。
 *
 * 判据：这几个是**用户级「成本 / 偏好 / 环境 / 节奏」参数**，不是「这个种类长什么样」——
-*   - `chatMemoryRounds`：带多少历史进上下文 = token 成本
-*   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
+ *   - `whisperModel` / `chatModel`：碎碎念 / 对话用哪个模型 = 成本与能力偏好
 *   - `whisperImageEnabled` / `chatImageEnabled`：要不要把表情包清单附进请求 = token 成本
 *   - `chatAnimationEnabled`：要不要把可表演动作清单附进对话请求 = token 成本
 *   - `chatImageLimit`：对话那张清单**最多几张**——同属 token 成本（清单每条消息都附）
@@ -866,7 +865,6 @@ const GLOBAL_DEFAULT_KEYS = [
 	"chatImageEnabled",
 	"chatAnimationEnabled",
 	"chatImageLimit",
-	"chatMemoryRounds",
 	"whisperModel",
 	"chatModel",
 	"eventsRefreshSec"
@@ -1023,10 +1021,6 @@ function workStatusTextsValid(value) {
 function topFieldValid(key, value) {
 	switch (key) {
 		case "whisperPrompt": return typeof value === "string" && value.length > 0;
-		case "chatMemoryRounds": {
-			const n = Number(value);
-			return Number.isFinite(n) && n >= 0;
-		}
 		case "chatImageLimit": {
 			const n = Number(value);
 			return Number.isFinite(n) && n >= 0;
@@ -1292,8 +1286,6 @@ function saveUserConfig(raw, existing) {
 	if (wm !== void 0 && !modelSelectionValid(wm)) return null;
 	const cm = o.chatModel;
 	if (cm !== void 0 && !modelSelectionValid(cm)) return null;
-	const cmr = o.chatMemoryRounds;
-	if (cmr !== void 0 && !topFieldValid("chatMemoryRounds", cmr)) return null;
 	const cil = o.chatImageLimit;
 	if (cil !== void 0 && !topFieldValid("chatImageLimit", cil)) return null;
 	const cleanModel = (v) => ({
@@ -1310,7 +1302,6 @@ function saveUserConfig(raw, existing) {
 	if (fo !== void 0) outConfig.font = fo;
 	if (wm !== void 0) outConfig.whisperModel = cleanModel(wm);
 	if (cm !== void 0) outConfig.chatModel = cleanModel(cm);
-	if (cmr !== void 0) outConfig.chatMemoryRounds = Number(cmr);
 	if (cil !== void 0) outConfig.chatImageLimit = Number(cil);
 	const bodyOwned = new Set(["pets"]);
 	if (ne !== void 0) bodyOwned.add("notificationsEnabled");
@@ -1322,7 +1313,6 @@ function saveUserConfig(raw, existing) {
 	if (fo !== void 0) bodyOwned.add("font");
 	if (wm !== void 0) bodyOwned.add("whisperModel");
 	if (cm !== void 0) bodyOwned.add("chatModel");
-	if (cmr !== void 0) bodyOwned.add("chatMemoryRounds");
 	if (cil !== void 0) bodyOwned.add("chatImageLimit");
 	if (existing && typeof existing === "object") for (const key of Object.keys(existing)) {
 		if (bodyOwned.has(key)) continue;
@@ -5624,7 +5614,6 @@ const chatWithPetShared = async (petId, text, images = [], imagePaths = [], vide
         const bucket = mem[found.entry];
         const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
         const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
-        const epochAtStart = memoryData.captureEpoch(found.entry, petId);
         const chatContext = await buildChatContext({
             system,
             history,
@@ -5635,7 +5624,7 @@ const chatWithPetShared = async (petId, text, images = [], imagePaths = [], vide
             scope: "owner-private",
             memoryScopes: ["owner"]
         });
-        return { epochAtStart, chatContext };
+        return { chatContext };
     });
     const chatContext = snapshot.chatContext;
     const generated = await generateChatWithMemory({ system: chatContext.system, history: chatContext.history, text: chatText, pool: [], images: imageList, found, memoryScopes: chatContext.scopes ?? ["owner"], videos: [] });
@@ -5657,15 +5646,11 @@ const chatWithPetShared = async (petId, text, images = [], imagePaths = [], vide
         ...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
         ...(typeof generated.action === "string" && generated.action ? { action: generated.action } : {})
     };
-    const committed = await memoryData.commitTurn({
+    await memoryData.commitTurn({
         entry: found.entry,
         petId,
-        epochAtStart: snapshot.epochAtStart,
         messages: [userMessage, assistantMessage]
     });
-    if (!committed.persisted) {
-        console.log("[dsh-pet] QQ 对话生成期间历史被删除/清空，跳过写回 pet=" + petId);
-    }
     return { text: final.text, emoji: final.emoji, voice: final.voice };
 };
 
@@ -5901,15 +5886,11 @@ ctx.effect(() => {
 		chatQueue = run.then(() => void 0, () => void 0);
 		return run;
 	};
-	/**
-	 * 对话记忆数据层：删除代数、按轮删除、清空、重置、孤儿历史清理。
-	 * 本地对话和 QQ 主人私聊共用同一个实例（因此共用删除代数）。
-	 */
+	/** 对话记忆写回数据层：本地对话和 QQ 主人私聊共用同一个串行写回入口。 */
 	const memoryData = createChatMemoryStore({
 		readMemory,
 		writeMemory,
-		withLock: withMemoryLock,
-		blockStore: memoryBlockStore
+		withLock: withMemoryLock
 	});
 	/** 某宠物的最终人设 system：**实例级** `pets[].whisperPrompt` 优先，没写回落到所属条目
 	*  （写在该条目 `pets` 里的实例 → 那个条目；主配置的实例 → `main`）的 whisperPrompt（合并器已填默认）。
@@ -5930,12 +5911,6 @@ ctx.effect(() => {
 		const name = String(found.pet.name ?? "");
 		const nameLine = name ? "你的名字是“" + name + "”。" : "";
 		return [petPersona(found.conf, found.pet), nameLine].filter((line) => line !== "").join("\n");
-	};
-	/** 对话记忆轮数（1 轮 = 1 问 1 答）：该宠物**所属条目**的 chatMemoryRounds（合并器已填默认非负数字）。
-	*  同样收**已解析的条目配置**：两个调用方都已经拿到 `findPetInstance` 的结果。 */
-	const memoryRounds = (conf) => {
-		const v = Number(conf.chatMemoryRounds);
-		return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 5;
 	};
 	/** 生成/返回某宠物的一句碎碎念（周期 GET 与菜单手动触发共用的同一逻辑）：
 	*  每只宠物独立生成（人设 = 它自己的 whisperPrompt，没写回落到所属条目）。生成成功就写进 S 的 pets.<id>.say——
@@ -6029,7 +6004,6 @@ ctx.effect(() => {
 			const bucket = mem[found.entry];
 			const entry = bucket && typeof bucket === "object" && !Array.isArray(bucket) ? bucket[petId] : void 0;
 			const history = entry && Array.isArray(entry.messages) ? entry.messages : [];
-			const epochAtStart = memoryData.captureEpoch(found.entry, petId);
 			const chatContext = await buildChatContext({
 				system,
 				history,
@@ -6040,7 +6014,7 @@ ctx.effect(() => {
 				scope: "local",
 				memoryScopes: ["owner"]
 			});
-			return { epochAtStart, chatContext };
+			return { chatContext };
 		});
 		const chatContext = snapshot.chatContext;
 		let generated;
@@ -6081,17 +6055,12 @@ ctx.effect(() => {
 			...(typeof generated.image === "string" && generated.image ? { meme: generated.image } : {}),
 			...(action ? { action } : {})
 		};
-		const committed = await memoryData.commitTurn({
+		await memoryData.commitTurn({
 			entry: found.entry,
 			petId,
-			epochAtStart: snapshot.epochAtStart,
 			messages: [userMessage, assistantMessage]
 		});
-		if (committed.persisted) {
-			void maybeRecordPrecious(petId, userText, final.text).catch((error) => console.warn("[dsh-pet] 珍贵对话记录失败：" + (error?.message ?? error)));
-		} else {
-			console.log("[dsh-pet] 生成期间历史被删除/清空，跳过写回 pet=" + petId);
-		}
+		void maybeRecordPrecious(petId, userText, final.text).catch((error) => console.warn("[dsh-pet] 珍贵对话记录失败：" + (error?.message ?? error)));
 		if (action) {
 			const record = playback.create(petId, action);
 			state.writePet(petId, "anim", {
@@ -7874,66 +7843,8 @@ if (rest === "diary") {
 				};
 			}
 		}
-		if (rest === "chat/memory") {
-			if (method !== "GET" && method !== "DELETE") return {
-				kind: "json",
-				status: 405,
-				obj: { error: "method not allowed" }
-			};
-			try {
-				const cfg = readAllConfig(configPaths);
-				const isKnownPet = (petId) => Boolean(findPetInstance(cfg, petId));
-				if (method === "DELETE") {
-					const result = await memoryData.deleteOrphans(isKnownPet);
-					return {
-						kind: "json",
-						status: 200,
-						obj: { ok: true, ...result }
-					};
-				}
-				const orphans = await memoryData.orphanHistory(isKnownPet);
-				return {
-					kind: "json",
-					status: 200,
-					obj: { ok: true, orphans }
-				};
-			} catch (e) {
-				return {
-					kind: "json",
-					status: 200,
-					obj: { ok: false, reason: "generate-error", message: e instanceof Error ? e.message : String(e) }
-				};
-			}
-		}
-		if (rest === "chat/reset") {
-			if (method !== "POST") return {
-				kind: "json",
-				status: 405,
-				obj: { error: "method not allowed" }
-			};
-			try {
-				const who = requirePet(url.searchParams, () => readAllConfig(configPaths), { surface: false });
-				if (!who.ok) return who.res;
-				const result = await memoryData.resetMemory({
-					entry: who.entry,
-					petId: who.petId,
-					scopes: ["owner"]
-				});
-				return {
-					kind: "json",
-					status: 200,
-					obj: { ok: true, ...result }
-				};
-			} catch (e) {
-				return {
-					kind: "json",
-					status: 200,
-					obj: { ok: false, reason: "generate-error", message: e instanceof Error ? e.message : String(e) }
-				};
-			}
-		}
 		if (rest === "chat") {
-			if (method !== "GET" && method !== "POST" && method !== "DELETE") return {
+			if (method !== "GET" && method !== "POST") return {
 				kind: "json",
 				status: 405,
 				obj: { error: "method not allowed" }
@@ -7949,25 +7860,12 @@ if (rest === "diary") {
 						obj: {
 							ok: false,
 							reason: "bad-request",
-							message: "rounds 必须是 0–200 的整数（不传则用配置）"
+							message: "rounds 必须是 0–200 的整数（不传则返回全部）"
 						}
 					};
 					roundsOverride = n;
 				}
 				let cfgCache;
-				let deleteTs = null;
-				if (method === "DELETE") {
-					deleteTs = parseTimestampList(url.searchParams.getAll("ts"));
-					if (deleteTs === null) return {
-						kind: "json",
-						status: 200,
-						obj: {
-							ok: false,
-							reason: "bad-request",
-							message: "ts 必须是非负整数（毫秒时间戳）"
-						}
-					};
-				}
 				const cfg = () => cfgCache ?? (cfgCache = readAllConfig(configPaths));
 				const who = requirePet(url.searchParams, cfg, { surface: method === "POST" });
 				if (!who.ok) return who.res;
@@ -7976,41 +7874,15 @@ if (rest === "diary") {
 					const mem = await readMemory();
 					const bucket = mem[who.entry] ?? {};
 					const list = (bucket[petId$1]?.messages ?? []).slice();
-					const rounds = roundsOverride ?? memoryRounds(who.conf);
-					const messages = sliceMemoryRounds(list, rounds);
+					const messages = roundsOverride === null ? list : sliceMemoryRounds(list, roundsOverride);
 					return {
 						kind: "json",
 						status: 200,
 						obj: {
 							ok: true,
 							messages,
-							rounds
+							rounds: roundsOverride
 						}
-					};
-				}
-				if (method === "DELETE") {
-					if (deleteTs !== null && deleteTs.length > 0) {
-						const result = await memoryData.deleteRounds({
-							entry: who.entry,
-							petId: petId$1,
-							tsList: deleteTs,
-							scopes: ["owner"]
-						});
-						return {
-							kind: "json",
-							status: 200,
-							obj: { ok: true, ...result }
-						};
-					}
-					const result = await memoryData.clearHistory({
-						entry: who.entry,
-						petId: petId$1,
-						scopes: ["owner"]
-					});
-					return {
-						kind: "json",
-						status: 200,
-						obj: { ok: true, ...result }
 					};
 				}
 				if (method === "POST") {
